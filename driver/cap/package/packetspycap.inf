@@ -1,0 +1,86 @@
+;-------------------------------------------------------------------------
+; PacketSpyCap.inf -- PacketSpy NDIS LightWeight Capture Filter (x64)
+;
+; Based on the Microsoft NDIS 6 LWF sample (MIT). Rebranded for PacketSpy.
+; Component id : MS_PacketSpyCap
+; Service name  : PacketSpyCap
+; Binary        : packetspycap.sys
+;-------------------------------------------------------------------------
+
+[Version]
+Signature       = "$Windows NT$"
+Class           = NetService
+ClassGUID       = {4D36E974-E325-11CE-BFC1-08002BE10318}
+CatalogFile     = packetspycap.cat
+PnpLockdown     = 1
+Provider        = %ProviderString%
+DriverVer       = 12/17/2026,1.0.0.2
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%PacketSpyCap_Desc%=Install, MS_PacketSpyCap
+
+;-------------------------------------------------------------------------
+; Installation
+;-------------------------------------------------------------------------
+[Install]
+AddReg=LWF_Ndi
+Characteristics=0x40000
+NetCfgInstanceId="{1e100568-7554-4eb6-975c-a40d23b7e882}"
+Copyfiles = packetspycap.copyfiles.sys
+
+[SourceDisksNames]
+1=%PacketSpyCap_Desc%,"",,
+
+[SourceDisksFiles]
+packetspycap.sys=1
+
+[DestinationDirs]
+packetspycap.copyfiles.sys=12
+
+[packetspycap.copyfiles.sys]
+packetspycap.sys,,,2
+
+;-------------------------------------------------------------------------
+; NDI
+;-------------------------------------------------------------------------
+[LWF_Ndi]
+HKR, Ndi,Service,,"PacketSpyCap"
+HKR, Ndi,CoServices,0x00010000,"PacketSpyCap"
+HKR, Ndi,HelpText,,%PacketSpyCap_HelpText%
+HKR, Ndi,FilterClass,, compression
+; 2 = modifying filter (passthrough at this stage)
+HKR, Ndi,FilterType,0x00010001,2
+HKR, Ndi\Interfaces,UpperRange,,"noupper"
+HKR, Ndi\Interfaces,LowerRange,,"nolower"
+HKR, Ndi\Interfaces, FilterMediaTypes,,"ethernet, wan, ppip"
+; 2 = Optional filter: if the driver ever fails to load, NDIS keeps the
+; network stack working instead of unbinding every protocol. (Use 1 for
+; Mandatory once the capture data path is field-proven.)
+HKR, Ndi,FilterRunType,0x00010001,2
+
+;-------------------------------------------------------------------------
+; Service
+;-------------------------------------------------------------------------
+[Install.Services]
+AddService=PacketSpyCap,,PacketSpyCap_Service_Inst
+
+[PacketSpyCap_Service_Inst]
+DisplayName     = %PacketSpyCap_Desc%
+ServiceType     = 1
+StartType       = 1
+ErrorControl    = 1
+ServiceBinary   = %12%\packetspycap.sys
+LoadOrderGroup  = NDIS
+Description     = %PacketSpyCap_Desc%
+
+[Install.Remove.Services]
+DelService=PacketSpyCap,0x200
+
+[Strings]
+ProviderString        = "PacketSpy"
+ManufacturerName      = "PacketSpy"
+PacketSpyCap_Desc     = "PacketSpy Capture Filter"
+PacketSpyCap_HelpText = "PacketSpy NDIS lightweight capture filter"

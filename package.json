@@ -1,0 +1,55 @@
+{
+  "name": "packetspy",
+  "productName": "截流 PacketSpy",
+  "version": "0.2.0",
+  "description": "截流 PacketSpy —— 本地全协议抓包、HTTPS 解密、拦截、查看与改包工具",
+  "main": "src/main/main.js",
+  "author": "PacketSpy",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "build": "electron-builder --win nsis",
+    "build:dir": "electron-builder --dir"
+  },
+  "build": {
+    "appId": "com.packetspy.app",
+    "productName": "截流 PacketSpy",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!resources/npcap/**",
+      "!vendor/**",
+      "!driver/**"
+    ],
+    "extraResources": [
+      { "from": "driver/cap/package", "to": "driver/cap/package" },
+      { "from": "driver/cap/update-cap.ps1", "to": "driver/cap/update-cap.ps1" },
+      { "from": "driver/cap/uninstall-cap.ps1", "to": "driver/cap/uninstall-cap.ps1" },
+      { "from": "driver/enable-testsigning.ps1", "to": "driver/enable-testsigning.ps1" },
+      { "from": "driver/install-test-cert.ps1", "to": "driver/install-test-cert.ps1" },
+      { "from": "driver/packetspy-test.cer", "to": "driver/packetspy-test.cer" }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "截流 PacketSpy"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "node-forge": "^1.4.5"
+  }
+}

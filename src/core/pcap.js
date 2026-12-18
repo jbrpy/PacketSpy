@@ -1,0 +1,435 @@
+/**
+ * pcap.js —— 网卡层全协议嗅探引擎
+ *
+ * 支持两种数据来源，均输出标准 pcap 字节流并在 Node 内流式解析：
+ *   1. 自研 PacketSpyCap NDIS 过滤驱动 + packetspy-reader.exe（无需 Npcap）；
+ *   2. Npcap 自带的 dumpcap（备选）。
+ *
+ * 支持 Ethernet / IPv4（TCP / UDP / ICMP / ARP），记录四元组、协议、标志与字节预览。
+ * 网络层捕获到的 TLS / QUIC 等加密流量仍为密文，解密由 MITM 代理层完成。
+ */
+
+const { spawn, execFileSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { EventEmitter } = require('events');
+
+const PROTO_NAME = { 1: 'ICMP', 6: 'TCP', 17: 'UDP' };
+const MAX_PACKETS = 5000;
+
+/* 渲染层会把网卡下拉值 Number() 化；dumpcap 索引从 1 开始，故用 -1 表示
+   自研驱动的“所有网卡”虚拟接口。 */
+const PSCAP_INDEX = -1;
+const PSCAP_SERVICE = 'PacketSpyCap';
+
+function dumpcapCandidates() {
+  return [
+    'C:\\Program Files\\Npcap\\dumpcap.exe',
+    'C:\\Program Files (x86)\\Npcap\\dumpcap.exe',
+    'C:\\Program Files\\Wireshark\\dumpcap.exe'
+  ];
+}
+
+function findDumpcap() {
+  return dumpcapCandidates().find((p) => fs.existsSync(p)) || null;
+}
+
+function npcapDirCandidates() {
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  return [path.join(pf, 'Npcap'), path.join(pf86, 'Npcap')];
+}
+
+function findNpcapDir() {
+  return npcapDirCandidates().find((d) => fs.existsSync(d)) || null;
+}
+
+/** 目录中存在实际驱动/运行库文件，而非仅残留的 install.log。 */
+function npcapDirHasFiles(dir) {
+  if (!dir) return false;
+  return ['npcap.sys', 'wpcap.dll', 'Packet.dll', 'npcap.cat', 'NPCAP.CAT']
+    .some((f) => fs.existsSync(path.join(dir, f)));
+}
+
+/** npcap 内核服务是否已注册（存在即可，STOPPED 也算已安装）。 */
+function isNpcapServiceInstalled() {
+  try {
+    const out = execFileSync(systemScPath(), ['query', 'npcap'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true
+    });
+    return /SERVICE_NAME:\s*npcap/i.test(out) || /STATE\s*:/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function psReaderCandidates() {
+  const resourcesPath = process.resourcesPath || '';
+  return [
+    path.join(resourcesPath, 'driver', 'cap', 'package', 'reader', 'packetspy-reader.exe'),
+    path.join(resourcesPath, 'driver', 'reader', 'packetspy-reader.exe'),
+    path.join(__dirname, '..', '..', 'driver', 'cap', 'package', 'reader', 'packetspy-reader.exe'),
+    path.join(__dirname, '..', '..', 'driver', 'cap', 'build', 'x64', 'packetspy-reader.exe')
+  ];
+}
+
+function findPsReader() {
+  return psReaderCandidates().find((p) => fs.existsSync(p)) || null;
+}
+
+function systemScPath() {
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  return path.join(root, 'System32', 'sc.exe');
+}
+
+/** 查询 PacketSpyCap 内核服务是否 RUNNING（同步、毫秒级）。 */
+function isPsServiceRunning() {
+  try {
+    const out = execFileSync(systemScPath(), ['query', PSCAP_SERVICE], {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true
+    });
+    return /RUNNING/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+/** 自研驱动 + 用户态读取器状态。 */
+function detectPsCap() {
+  const reader = findPsReader();
+  const serviceRunning = isPsServiceRunning();
+  return {
+    index: PSCAP_INDEX,
+    id: 'packetspycap-all',
+    engine: 'packetspycap',
+    service: PSCAP_SERVICE,
+    reader,
+    readerExists: !!reader,
+    serviceRunning,
+    available: !!reader && serviceRunning
+  };
+}
+
+/** 检测可用抓包引擎；兼容旧的 Npcap 字段。 */
+function detectDriver() {
+  const dumpcap = findDumpcap();
+  const npcapDir = findNpcapDir();
+  const npcapService = isNpcapServiceInstalled();
+  const npcapFiles = npcapDirHasFiles(npcapDir);
+  // 驱动级安装：服务已注册、目录含真实驱动文件，或存在 dumpcap。
+  const npcapInstalled = npcapService || npcapFiles || !!dumpcap;
+  const npcap = {
+    installed: npcapInstalled,
+    dumpcap,
+    dir: npcapDir,
+    service: 'npcap',
+    serviceInstalled: npcapService,
+    dumpcapReady: !!dumpcap
+  };
+  const pscap = detectPsCap();
+  const installed = npcap.installed || pscap.available;
+  return {
+    ...npcap,
+    npcap,
+    npcapService,
+    pscap,
+    installed,
+    anyInstalled: installed,
+    engine: pscap.available ? 'packetspycap' : (dumpcap ? 'npcap' : null)
+  };
+}
+
+function tcpFlags(flag) {
+  const out = [];
+  if (flag & 0x01) out.push('FIN');
+  if (flag & 0x02) out.push('SYN');
+  if (flag & 0x04) out.push('RST');
+  if (flag & 0x08) out.push('PSH');
+  if (flag & 0x10) out.push('ACK');
+  if (flag & 0x20) out.push('URG');
+  return out;
+}
+
+class RawSniffer extends EventEmitter {
+  constructor() {
+    super();
+    this.proc = null;
+    this.buf = Buffer.alloc(0);
+    this.globalParsed = false;
+    this.packets = new Map();
+    this.seq = 0;
+    this.running = false;
+    this.iface = null;
+    this.engine = null;
+  }
+
+  /** 列出网卡：自研全局捕获项（若读取器存在）+ dumpcap 网卡列表。 */
+  listInterfaces() {
+    return new Promise((resolve) => {
+      const items = [];
+      const ps = detectPsCap();
+
+      if (ps.readerExists) {
+        items.push({
+          index: PSCAP_INDEX,
+          name: 'PacketSpyCap 全局捕获',
+          description: ps.serviceRunning
+            ? 'PacketSpyCap 自研内核驱动 · 所有网卡'
+            : 'PacketSpyCap（驱动未运行，需测试模式并加载）',
+          engine: 'packetspycap'
+        });
+      }
+
+      const dumpcap = findDumpcap();
+      if (!dumpcap) return resolve(items);
+
+      const proc = spawn(dumpcap, ['-D'], { encoding: 'utf8', windowsHide: true });
+      let out = '';
+      proc.stdout.on('data', (d) => (out += d));
+      proc.on('close', () => {
+        const list = out.split(/\r?\n/).map((line) => {
+          const m = line.match(/^\s*(\d+)\.(.*?)(?:\s+\((.*)\))?\s*$/);
+          if (!m) return null;
+          return {
+            index: Number(m[1]),
+            name: m[2].trim(),
+            description: m[3] || m[2].trim(),
+            engine: 'npcap'
+          };
+        }).filter(Boolean);
+        resolve(items.concat(list));
+      });
+      proc.on('error', () => resolve(items));
+    });
+  }
+
+  start(iface) {
+    this.stop();
+    this.iface = iface;
+    this.buf = Buffer.alloc(0);
+    this.globalParsed = false;
+
+    // 显式选择自研引擎，或没有 dumpcap 但自研驱动可用时自动兜底。
+    if (Number(iface) === PSCAP_INDEX) {
+      return this._startPsReader();
+    }
+
+    const dumpcap = findDumpcap();
+    if (!dumpcap) {
+      const ps = detectPsCap();
+      if (ps.available) return this._startPsReader();
+      this.emit('log', '未检测到可用抓包引擎（PacketSpyCap 驱动或 Npcap）。');
+      return false;
+    }
+
+    this.engine = 'npcap';
+    this.proc = spawn(dumpcap, ['-i', String(iface), '-w', '-'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    this.running = true;
+
+    this.proc.stdout.on('data', (chunk) => this._feed(chunk));
+    this.proc.stderr.on('data', (d) => this.emit('log', `dumpcap: ${d.toString().trim()}`));
+    this.proc.on('close', (code) => {
+      this.running = false;
+      this.emit('log', `嗅探进程退出（代码 ${code}）`);
+    });
+    this.proc.on('error', (err) => {
+      this.running = false;
+      this.emit('log', `嗅探启动失败: ${err.message}`);
+    });
+    this.emit('log', `网卡嗅探已启动（适配器 ${iface}）`);
+    return true;
+  }
+
+  /** 启动 packetspy-reader.exe，其 stdout 为标准 pcap 流。 */
+  _startPsReader() {
+    const reader = findPsReader();
+    if (!reader) {
+      this.emit('log', '未找到 packetspy-reader.exe，无法使用自研驱动抓包。');
+      return false;
+    }
+
+    const ps = detectPsCap();
+    if (!ps.serviceRunning) {
+      this.emit('log', 'PacketSpyCap 驱动未运行。请确认已进入测试签名模式、重启并安装驱动（driver\\cap\\update-cap.ps1）。');
+      return false;
+    }
+
+    this.engine = 'packetspycap';
+    this.proc = spawn(reader, [], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    this.running = true;
+
+    this.proc.stdout.on('data', (chunk) => this._feed(chunk));
+    this.proc.stderr.on('data', (d) => {
+      const msg = d.toString().trim();
+      if (msg) this.emit('log', `PacketSpyCap: ${msg}`);
+    });
+    this.proc.on('close', (code) => {
+      this.running = false;
+      this.emit('log', `内核捕获读取器退出（代码 ${code}）`);
+    });
+    this.proc.on('error', (err) => {
+      this.running = false;
+      this.emit('log', `读取器启动失败: ${err.message}`);
+    });
+
+    this.emit('log', 'PacketSpyCap 内核捕获已启动（全部网卡，以太网帧）。');
+    return true;
+  }
+
+  stop() {
+    if (this.proc) {
+      try { this.proc.kill(); } catch { /* 忽略 */ }
+      this.proc = null;
+    }
+    this.running = false;
+  }
+
+  _feed(chunk) {
+    this.buf = Buffer.concat([this.buf, chunk]);
+
+    if (!this.globalParsed) {
+      if (this.buf.length < 24) return;
+      const magic = this.buf.readUInt32LE(0);
+      if (magic !== 0xa1b2c3d4 && magic !== 0xa1b2cd34) {
+        this.emit('log', 'pcap 全局头校验失败，无法识别抓包格式。');
+        this.stop();
+        return;
+      }
+      this.buf = this.buf.slice(24);
+      this.globalParsed = true;
+    }
+
+    while (this.buf.length >= 16) {
+      const tsSec = this.buf.readUInt32LE(0);
+      const tsUsec = this.buf.readUInt32LE(4);
+      const inclLen = this.buf.readUInt32LE(8);
+      const origLen = this.buf.readUInt32LE(12);
+      if (inclLen <= 0 || inclLen > 65535) break;
+      if (this.buf.length < 16 + inclLen) break;
+
+      const record = this.buf.slice(16, 16 + inclLen);
+      this.buf = this.buf.slice(16 + inclLen);
+      this._parseRecord(record, tsSec, tsUsec, origLen);
+    }
+  }
+
+  _parseRecord(record, tsSec, tsUsec, origLen) {
+    if (record.length < 14) return;
+    const ethType = record.readUInt16BE(12);
+    let packet = {
+      id: 'p' + (++this.seq),
+      seq: this.seq,
+      time: new Date(tsSec * 1000 + tsUsec / 1000),
+      protocol: 'Other',
+      src: '', srcPort: null,
+      dst: '', dstPort: null,
+      length: record.length,
+      origLen,
+      flags: [],
+      hex: record.toString('hex'),
+      payloadOffset: 14,
+      payloadLen: 0,
+      detail: ''
+    };
+
+    if (ethType === 0x0806) {
+      packet.protocol = 'ARP';
+      packet.src = record.slice(6, 12).map((b) => b.toString(16).padStart(2, '0')).join(':');
+      packet.dst = record.slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join(':');
+    } else if (ethType === 0x86dd) {
+      packet.protocol = 'IPv6';
+    } else if (ethType === 0x0800) {
+      this._parseIpv4(record, packet);
+    }
+
+    // 容量控制
+    if (this.packets.size >= MAX_PACKETS) {
+      const first = this.packets.keys().next().value;
+      this.packets.delete(first);
+    }
+    this.packets.set(packet.id, packet);
+    this.emit('packet', this.buildSummary(packet));
+  }
+
+  _parseIpv4(record, packet) {
+    const ipOff = 14;
+    if (record.length < ipOff + 20) return;
+    const ihl = (record[ipOff] & 0x0f) * 4;
+    const proto = record[ipOff + 9];
+    packet.src = `${record[ipOff + 12]}.${record[ipOff + 13]}.${record[ipOff + 14]}.${record[ipOff + 15]}`;
+    packet.dst = `${record[ipOff + 16]}.${record[ipOff + 17]}.${record[ipOff + 18]}.${record[ipOff + 19]}`;
+    packet.protocol = PROTO_NAME[proto] || `IP(${proto})`;
+
+    const transportOff = ipOff + ihl;
+    if (proto === 6 && record.length >= transportOff + 20) {
+      packet.srcPort = record.readUInt16BE(transportOff);
+      packet.dstPort = record.readUInt16BE(transportOff + 2);
+      const dataOff = (record[transportOff + 12] >> 4) * 4;
+      packet.flags = tcpFlags(record[transportOff + 13]);
+      packet.payloadOffset = transportOff + dataOff;
+    } else if (proto === 17 && record.length >= transportOff + 8) {
+      packet.srcPort = record.readUInt16BE(transportOff);
+      packet.dstPort = record.readUInt16BE(transportOff + 2);
+      packet.payloadOffset = transportOff + 8;
+    }
+    packet.payloadLen = Math.max(0, record.length - packet.payloadOffset);
+  }
+
+  buildSummary(p) {
+    return {
+      id: p.id,
+      seq: p.seq,
+      time: p.time.toISOString(),
+      protocol: p.protocol,
+      src: p.src,
+      srcPort: p.srcPort,
+      dst: p.dst,
+      dstPort: p.dstPort,
+      length: p.length,
+      flags: p.flags,
+      payloadLen: p.payloadLen
+    };
+  }
+
+  listPackets() {
+    return [...this.packets.values()].map((p) => this.buildSummary(p));
+  }
+
+  getPacket(id) {
+    const p = this.packets.get(id);
+    if (!p) return null;
+    const previewHex = p.hex.slice(0, 64);
+    return {
+      ...this.buildSummary(p),
+      hex: p.hex,
+      previewHex,
+      payloadOffset: p.payloadOffset,
+      payloadLen: p.payloadLen,
+      detail: p.detail
+    };
+  }
+
+  clear() {
+    this.packets.clear();
+    this.seq = 0;
+  }
+}
+
+module.exports = {
+  RawSniffer,
+  detectDriver,
+  detectPsCap,
+  findPsReader,
+  isPsServiceRunning,
+  PSCAP_INDEX
+};

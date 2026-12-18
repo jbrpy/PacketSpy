@@ -1,0 +1,30 @@
+node_modules/
+dist/
+out/
+*.log
+
+# 第三方安装器：Npcap 免费版不允许再分发，仅保留目录占位
+resources/npcap/
+vendor/
+
+# 抓包数据 / 临时产物（可能包含真实流量）
+*.pcap
+*.pcapng
+capture-test.*
+
+# 驱动构建中间目录（保留 driver/cap/package 预编译产物用于打包）
+driver/build/
+driver/cap/build/
+driver/cap/x64/
+driver/cap/x86/
+driver/cap/**/obj/
+driver/cap/**/bin/
+driver/min/
+driver/cap-ref/
+driver/sys-path.txt
+
+# 系统与编辑器
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,661 @@
+/**
+ * proxy.js —— 本地 HTTP/HTTPS 中间人（MITM）代理引擎
+ *
+ * 工作方式：
+ *  - 在 127.0.0.1 上监听本地代理端口；
+ *  - 明文 HTTP 请求直接转发到上游；
+ *  - HTTPS 通过 CONNECT 建立隧道，使用根 CA 动态签发的站点证书与客户端握手解密，
+ *    再以独立 TLS 连接访问上游服务器，从而在本机解密明文流量；
+ *  - 全程记录请求 / 响应头与体（自动解压 gzip / deflate / br）；
+ *  - 支持「请求断点」「响应断点」：命中后挂起，等待界面指令放行 / 修改 / 丢弃。
+ *
+ * 说明：当前版本聚焦 HTTP/1.1；HTTP/2、WebSocket 升级帧暂按透传处理。
+ */
+
+const net = require('net');
+const tls = require('tls');
+const zlib = require('zlib');
+const { EventEmitter } = require('events');
+
+const HOP_BY_HOP = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection'
+]);
+
+// ---------------------------------------------------------------- 工具函数
+
+function getHeader(headers, name) {
+  const hit = headers.find((h) => h.k.toLowerCase() === name.toLowerCase());
+  return hit ? hit.v : '';
+}
+
+function removeHeader(headers, name) {
+  return headers.filter((h) => h.k.toLowerCase() !== name.toLowerCase());
+}
+
+function nextData(sock) {
+  return new Promise((resolve, reject) => {
+    const onChunk = (chunk) => {
+      sock.removeListener('data', onChunk);
+      resolve(chunk);
+    };
+    sock.once('data', onChunk);
+    sock.once('error', reject);
+  });
+}
+
+function parseHead(headBuf) {
+  const text = headBuf.toString('utf8');
+  const lines = text.split('\r\n');
+  const firstLine = lines.shift() || '';
+  const headers = [];
+  for (const line of lines) {
+    const i = line.indexOf(':');
+    if (i > 0) headers.push({ k: line.slice(0, i).trim(), v: line.slice(i + 1).trim() });
+  }
+  return { firstLine, headers };
+}
+
+/** 读取请求 / 响应头，返回 { head, rest } */
+function readHeaders(sock) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx !== -1) {
+        sock.removeListener('data', onData);
+        sock.removeListener('error', onErr);
+        resolve({ ...parseHead(buf.slice(0, idx)), rest: buf.slice(idx + 4) });
+      }
+    };
+    const onErr = (err) => {
+      sock.removeListener('data', onData);
+      reject(err);
+    };
+    sock.on('data', onData);
+    sock.once('error', onErr);
+  });
+}
+
+async function readChunked(sock, initial) {
+  let buf = initial || Buffer.alloc(0);
+  const chunks = [];
+  // 持续读取直到遇到 0 长度块
+  for (;;) {
+    let lineEnd = buf.indexOf('\r\n');
+    while (lineEnd === -1) {
+      buf = Buffer.concat([buf, await nextData(sock)]);
+      lineEnd = buf.indexOf('\r\n');
+    }
+    const sizeLine = buf.slice(0, lineEnd).toString('utf8').trim();
+    const size = parseInt(sizeLine.split(';')[0], 16);
+    buf = buf.slice(lineEnd + 2);
+    if (size === 0) break;
+    while (buf.length < size + 2) {
+      buf = Buffer.concat([buf, await nextData(sock)]);
+    }
+    chunks.push(buf.slice(0, size));
+    buf = buf.slice(size + 2); // 跳过 chunk 末尾 CRLF
+  }
+  return Buffer.concat(chunks);
+}
+
+function bodyMustBeEmpty(method, status) {
+  if (method === 'HEAD') return true;
+  if (status === 204 || status === 304) return true;
+  if (Number.isInteger(status) && status >= 100 && status < 200) return true;
+  return false;
+}
+
+/** 读取直到对端关闭连接（用于既无 Content-Length 也非 chunked 的响应）。 */
+function readUntilClose(sock, initial) {
+  return new Promise((resolve, reject) => {
+    let buf = initial || Buffer.alloc(0);
+    const onData = (c) => { buf = Buffer.concat([buf, c]); };
+    const onEnd = () => { cleanup(); resolve(buf); };
+    const onErr = (e) => { cleanup(); reject(e); };
+    function cleanup() {
+      sock.removeListener('data', onData);
+      sock.removeListener('end', onEnd);
+      sock.removeListener('error', onErr);
+    }
+    sock.on('data', onData);
+    sock.on('end', onEnd);
+    sock.on('error', onErr);
+  });
+}
+
+async function readBody(sock, headers, initial, opts = {}) {
+  if (bodyMustBeEmpty(opts.method, opts.status)) return Buffer.alloc(0);
+
+  const te = getHeader(headers, 'transfer-encoding');
+  const cl = parseInt(getHeader(headers, 'content-length'), 10);
+  let buf = initial || Buffer.alloc(0);
+
+  if (/chunked/i.test(te || '')) return readChunked(sock, buf);
+
+  if (Number.isFinite(cl) && cl > 0) {
+    while (buf.length < cl) {
+      buf = Buffer.concat([buf, await nextData(sock)]);
+    }
+    return buf.slice(0, cl);
+  }
+
+  // 请求侧无长度时不能等连接关闭（连接可能复用），按空 body 处理；
+  // 仅响应侧允许按“连接关闭”作为 body 结束标志。
+  if (opts.allowEof) return readUntilClose(sock, buf);
+  return Buffer.alloc(0);
+}
+
+function decodeContent(body, encoding) {
+  if (!encoding || !body.length) return body;
+  switch (encoding.toLowerCase()) {
+    case 'gzip':
+    case 'x-gzip':
+      return zlib.gunzipSync(body);
+    case 'deflate':
+      try { return zlib.inflateSync(body); } catch { return zlib.inflateRawSync(body); }
+    case 'br':
+      return zlib.brotliDecompressSync(body);
+    default:
+      return body;
+  }
+}
+
+/** 解码失败时保留原始字节与内容编码，避免删掉编码头却回传未解压数据导致页面损坏。 */
+function decodeOrRaw(body, encoding) {
+  if (!encoding || !body.length) return { body, decoded: true };
+  try {
+    return { body: decodeContent(body, encoding), decoded: true };
+  } catch {
+    return { body, decoded: false };
+  }
+}
+
+function classifyType(contentType) {
+  const t = (contentType || '').toLowerCase();
+  if (t.includes('json')) return 'json';
+  if (t.includes('html')) return 'html';
+  if (t.includes('javascript') || t.includes('ecmascript')) return 'js';
+  if (t.includes('css')) return 'css';
+  if (t.includes('xml')) return 'xml';
+  if (t.startsWith('image/')) return 'image';
+  if (t.startsWith('font/')) return 'font';
+  if (t.includes('text')) return 'text';
+  return 'other';
+}
+
+function bodyToText(buf) {
+  if (!buf || !buf.length) return '';
+  // 简单判断可打印文本，避免把二进制大段输出为乱码
+  const sample = buf.slice(0, 512);
+  let nonPrint = 0;
+  for (const b of sample) {
+    if (b === 9 || b === 10 || b === 13 || (b >= 32 && b < 127) || b >= 128) continue;
+    nonPrint++;
+  }
+  if (nonPrint / sample.length > 0.15) return '';
+  return buf.toString('utf8');
+}
+
+// ---------------------------------------------------------------- 代理引擎
+
+class MitmProxy extends EventEmitter {
+  /**
+   * @param {{port:number, certManager:object}} opts
+   */
+  constructor(opts) {
+    super();
+    this.port = opts.port || 8888;
+    this.certs = opts.certManager;
+    this.server = null;
+    this.running = false;
+    this.sessions = new Map();
+    this.seq = 0;
+    this.maxSessions = 2000;
+    this.breakOnRequest = false;
+    this.breakOnResponse = false;
+    this._pending = new Map(); // sessionId -> { stage, resolve }
+    this._clients = new Set();
+  }
+
+  start() {
+    if (this.running) return;
+    this.server = net.createServer((sock) => this._onClient(sock).catch((err) => {
+      this.emit('log', `连接处理异常: ${err.stack || err.message}`);
+      sock.destroy();
+    }));
+    this.server.on('error', (err) => this.emit('log', `代理服务错误: ${err.message}`));
+    this.server.listen(this.port, '127.0.0.1', () => {
+      this.running = true;
+      this.emit('log', `代理已启动：127.0.0.1:${this.port}`);
+    });
+  }
+
+  stop() {
+    if (!this.running) return;
+    this.running = false;
+    for (const sock of this._clients) sock.destroy();
+    this._clients.clear();
+    if (this.server) {
+      this.server.close(() => this.emit('log', '代理已停止。'));
+      this.server = null;
+    }
+  }
+
+  setBreakpoints({ request, response }) {
+    this.breakOnRequest = !!request;
+    this.breakOnResponse = !!response;
+  }
+
+  clearSessions() {
+    this.sessions.clear();
+  }
+
+  getSession(id) {
+    return this.sessions.get(id) || null;
+  }
+
+  listSessions() {
+    return [...this.sessions.values()].map((s) => this.buildSummary(s));
+  }
+
+  // ------------------------------------------------------------- 连接入口
+
+  async _onClient(sock) {
+    this._clients.add(sock);
+    sock.on('close', () => this._clients.delete(sock));
+
+    let head;
+    try {
+      head = await readHeaders(sock);
+      this.emit('log', `解析首行: ${JSON.stringify(head.firstLine)}`);
+    } catch (err) {
+      this.emit('log', `读取头失败: ${err.message}`);
+      return sock.destroy();
+    }
+    if (!head.firstLine) return sock.destroy();
+
+    const match = head.firstLine.match(/^(\S+)\s+(\S+)\s+HTTP\/([\d.]+)/);
+    if (!match) return sock.destroy();
+
+    const method = match[1];
+    const target = match[2];
+    const version = match[3];
+
+    if (method === 'CONNECT') {
+      await this._handleConnect(sock, target, head);
+    } else {
+      await this._handlePlain(sock, method, target, version, head, {
+        scheme: 'http', encrypted: false
+      });
+    }
+  }
+
+  async _handleConnect(sock, target, head) {
+    const idx = target.lastIndexOf(':');
+    const host = idx > 0 ? target.slice(0, idx) : target;
+    const port = idx > 0 ? parseInt(target.slice(idx + 1), 10) : 443;
+
+    // 先回复客户端隧道已建立
+    sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+
+    let secure;
+    try {
+      const entry = this.certs.getHostCertificate(host);
+      secure = new tls.TLSSocket(sock, {
+        secureContext: entry.context,
+        isServer: true,
+        servername: host,
+        // 本代理的报文解析器面向 HTTP/1.x；显式拒绝与浏览器协商 HTTP/2，
+        // 否则浏览器可能发来 h2 二进制帧，表现为大量网站经代理后打不开。
+        ALPNProtocols: ['http/1.1']
+      });
+      await new Promise((resolve, reject) => {
+        secure.once('secure', resolve);
+        secure.once('error', reject);
+      });
+    } catch (err) {
+      this.emit('log', `TLS 握手失败 ${host}: ${err.message}`);
+      return sock.destroy();
+    }
+
+    // 握手后客户端发来明文 HTTP 请求
+    let inner;
+    try {
+      inner = await readHeaders(secure);
+    } catch (err) {
+      return secure.destroy();
+    }
+    const m = inner.firstLine.match(/^(\S+)\s+(\S+)\s+HTTP\/([\d.]+)/);
+    if (!m) return secure.destroy();
+
+    await this._handlePlain(secure, m[1], m[2], m[3], inner, {
+      scheme: 'https', encrypted: true, host, port
+    });
+  }
+
+  // ------------------------------------------------------------- 明文转发
+
+  async _handlePlain(sock, method, target, version, head, meta) {
+    let host = meta.host || '';
+    let port = meta.port || (meta.scheme === 'https' ? 443 : 80);
+    let path = target;
+
+    // 绝对 URI（明文代理常见）
+    if (/^https?:\/\//i.test(target)) {
+      const u = new URL(target);
+      host = u.hostname;
+      port = u.port ? parseInt(u.port, 10) : (u.protocol === 'https:' ? 443 : 80);
+      path = u.pathname + u.search;
+      meta.scheme = u.protocol.replace(':', '');
+    } else {
+      const hostHeader = getHeader(head.headers, 'host');
+      if (hostHeader) {
+        const hi = hostHeader.lastIndexOf(':');
+        host = hi > 0 ? hostHeader.slice(0, hi) : hostHeader;
+        port = hi > 0 ? parseInt(hostHeader.slice(hi + 1), 10) : port;
+      }
+    }
+    if (!host) return sock.destroy();
+
+    // 读取请求体
+    const reqBodyRaw = await readBody(sock, head.headers, head.rest, { method });
+    const reqEncoding = getHeader(head.headers, 'content-encoding');
+    const reqDecoded = decodeOrRaw(reqBodyRaw, reqEncoding);
+    const reqBodyDecoded = reqDecoded.body;
+
+    const session = this._newSession({
+      method, host, port, path, scheme: meta.scheme, encrypted: meta.encrypted,
+      reqHeaders: head.headers, reqBody: reqBodyDecoded
+    });
+    session.upstream = null;
+
+    // 请求断点
+    let reqHeaders = head.headers.map((h) => ({ ...h }));
+    let finalReqBody = reqBodyDecoded;
+    if (this.breakOnRequest) {
+      const decision = await this._awaitIntercept(session, 'request');
+      if (!decision || decision.action === 'drop') {
+        session.state = 'dropped';
+        session.error = '请求被手动丢弃';
+        this._pushUpdate(session);
+        return sock.destroy();
+      }
+      if (decision.request) {
+        if (decision.request.headers) reqHeaders = decision.request.headers;
+        if (decision.request.body !== undefined) finalReqBody = Buffer.from(decision.request.body, 'utf8');
+      }
+    }
+    this._applyRequest(session, reqHeaders, finalReqBody);
+    // 断点里改过 body 后按明文转发，需要移除原内容编码；否则沿用解码是否成功。
+    const reqEncodingStripped = reqDecoded.decoded || finalReqBody !== reqBodyDecoded;
+
+    this.emit('log', `收到 ${method} ${target} -> ${host}:${port}${path}`);
+
+    // 连接上游
+    let upstream;
+    try {
+      upstream = await this._connectUpstream(host, port, meta.scheme === 'https', host);
+      session.upstream = upstream;
+      this.emit('log', `上游已连接 ${host}:${port}`);
+    } catch (err) {
+      session.state = 'error';
+      session.error = `上游连接失败: ${err.message}`;
+      this._pushUpdate(session);
+      this._safeWrite(sock, this._buildResponse(502, 'Bad Gateway', [], Buffer.from(session.error)));
+      return sock.destroy();
+    }
+
+    upstream.on('error', (err) => this.emit('log', `上游错误 ${host}: ${err.message}`));
+
+    // 构造并发送请求报文
+    const requestLine = `${method} ${path} HTTP/1.1`;
+    const forwardHeaders = this._cleanHeaders(reqHeaders, finalReqBody.length, {
+      stripEncoding: reqEncodingStripped
+    });
+    upstream.write(this._buildRequest(requestLine, forwardHeaders, finalReqBody));
+
+    // 读取响应
+    let resHead;
+    try {
+      resHead = await readHeaders(upstream);
+    } catch (err) {
+      session.state = 'error';
+      session.error = `读取响应失败: ${err.message}`;
+      this._pushUpdate(session);
+      return sock.destroy();
+    }
+
+    this.emit('log', `上游响应: ${resHead.firstLine}`);
+    const resLineMatch = resHead.firstLine.match(/^HTTP\/([\d.]+)\s+(\d+)\s*(.*)$/);
+    const statusCode = resLineMatch ? parseInt(resLineMatch[2], 10) : 0;
+    const statusMessage = resLineMatch ? resLineMatch[3] : '';
+    const resBodyRaw = await readBody(upstream, resHead.headers, resHead.rest, {
+      method,
+      status: statusCode,
+      allowEof: true
+    });
+    const resEncoding = getHeader(resHead.headers, 'content-encoding');
+    const resDecoded = decodeOrRaw(resBodyRaw, resEncoding);
+    const resBody = resDecoded.body;
+
+    this._applyResponse(session, statusCode, statusMessage, resHead.headers, resBody);
+
+    // 响应断点
+    let resHeaders = resHead.headers.map((h) => ({ ...h }));
+    let finalResBody = resBody;
+    if (this.breakOnResponse) {
+      const decision = await this._awaitIntercept(session, 'response');
+      if (!decision || decision.action === 'drop') {
+        session.state = 'dropped';
+        session.error = '响应被手动丢弃';
+        this._pushUpdate(session);
+        return sock.destroy();
+      }
+      if (decision.response) {
+        if (decision.response.statusCode !== undefined) session.statusCode = decision.response.statusCode;
+        if (decision.response.headers) resHeaders = decision.response.headers;
+        if (decision.response.body !== undefined) finalResBody = Buffer.from(decision.response.body, 'utf8');
+      }
+    }
+    this._applyResponse(session, session.statusCode, session.statusMessage, resHeaders, finalResBody);
+
+    // 回写客户端（成功解压或断点改写后去掉内容编码与分块，按实际长度回写；
+    // 若原始压缩体解码失败则保留原编码，原样透传，避免损坏响应）。
+    const resEncodingStripped = resDecoded.decoded || finalResBody !== resBody;
+    const clientHeaders = this._cleanHeaders(resHeaders, finalResBody.length, {
+      stripEncoding: resEncodingStripped
+    });
+    this._safeWrite(sock, this._buildResponse(session.statusCode, session.statusMessage, clientHeaders, finalResBody));
+
+    session.state = 'done';
+    session.durationMs = Date.now() - session.startedAt;
+    this._pushUpdate(session);
+
+    // MVP：处理完单请求后关闭连接（keep-alive 复用见后续版本）
+    upstream.destroy();
+    sock.destroy();
+  }
+
+  _connectUpstream(host, port, secure, servername) {
+    return new Promise((resolve, reject) => {
+      let conn;
+      if (secure) {
+        conn = tls.connect({ host, port, servername, rejectUnauthorized: false, minVersion: 'TLSv1.2' });
+      } else {
+        conn = net.connect({ host, port });
+      }
+      const onReady = () => {
+        // 连接建立后取消连接超时，避免长响应/空闲连接被定时器误杀。
+        conn.setTimeout(0);
+        resolve(conn);
+      };
+      conn.once('connect', onReady);
+      conn.once('secureConnect', onReady);
+      conn.once('error', reject);
+      conn.setTimeout(15000, () => { conn.destroy(); reject(new Error('连接超时')); });
+    });
+  }
+
+  // ------------------------------------------------------------- 报文构造
+
+  _cleanHeaders(headers, bodyLen, opts = {}) {
+    const stripEncoding = opts.stripEncoding !== false;
+    let out = headers.filter((h) => !HOP_BY_HOP.has(h.k.toLowerCase()));
+    if (stripEncoding) out = removeHeader(out, 'content-encoding');
+    out = removeHeader(out, 'content-length');
+    // 当前每个连接只处理一个请求/响应后主动关闭，显式告知对端，
+    // 避免浏览器在已关闭的 keep-alive 连接上复用导致偶发加载失败。
+    out = removeHeader(out, 'connection');
+    out.push({ k: 'Connection', v: 'close' });
+    if (bodyLen > 0) out.push({ k: 'Content-Length', v: String(bodyLen) });
+    return out;
+  }
+
+  _buildRequest(requestLine, headers, body) {
+    const head = [requestLine];
+    for (const h of headers) head.push(`${h.k}: ${h.v}`);
+    return Buffer.concat([
+      Buffer.from(head.join('\r\n') + '\r\n\r\n', 'utf8'),
+      body
+    ]);
+  }
+
+  _buildResponse(statusCode, statusMessage, headers, body) {
+    const head = [`HTTP/1.1 ${statusCode} ${statusMessage || ''}`];
+    for (const h of headers) head.push(`${h.k}: ${h.v}`);
+    return Buffer.concat([
+      Buffer.from(head.join('\r\n') + '\r\n\r\n', 'utf8'),
+      body
+    ]);
+  }
+
+  _safeWrite(sock, data) {
+    if (!sock.destroyed) sock.write(data);
+  }
+
+  // ------------------------------------------------------------- 会话记录
+
+  _newSession(data) {
+    const id = 's' + (++this.seq);
+    const portPart = (data.port !== 80 && data.port !== 443) ? `:${data.port}` : '';
+    const session = {
+      id,
+      seq: this.seq,
+      method: data.method,
+      host: data.host,
+      port: data.port,
+      path: data.path,
+      scheme: data.scheme,
+      encrypted: data.encrypted,
+      url: `${data.scheme}://${data.host}${portPart}${data.path}`,
+      reqHeaders: data.reqHeaders,
+      reqBody: data.reqBody,
+      reqBodyText: bodyToText(data.reqBody),
+      statusCode: 0,
+      statusMessage: '',
+      resHeaders: [],
+      resBody: Buffer.alloc(0),
+      resBodyText: '',
+      resType: '',
+      sizeReq: data.reqBody.length,
+      sizeRes: 0,
+      durationMs: 0,
+      state: 'request',
+      error: '',
+      startedAt: Date.now(),
+      upstream: null
+    };
+    this.sessions.set(id, session);
+    if (this.sessions.size > this.maxSessions) {
+      const first = this.sessions.keys().next().value;
+      this.sessions.delete(first);
+    }
+    this._pushUpdate(session);
+    return session;
+  }
+
+  _applyRequest(session, headers, body) {
+    session.reqHeaders = headers;
+    session.reqBody = body;
+    session.reqBodyText = bodyToText(body);
+    session.sizeReq = body.length;
+  }
+
+  _applyResponse(session, statusCode, statusMessage, headers, body) {
+    session.statusCode = statusCode;
+    session.statusMessage = statusMessage;
+    session.resHeaders = headers;
+    session.resBody = body;
+    session.resBodyText = bodyToText(body);
+    session.resType = classifyType(getHeader(headers, 'content-type'));
+    session.sizeRes = body.length;
+  }
+
+  buildSummary(session) {
+    return {
+      id: session.id,
+      seq: session.seq,
+      method: session.method,
+      url: session.url,
+      host: session.host,
+      path: session.path,
+      scheme: session.scheme,
+      encrypted: session.encrypted,
+      statusCode: session.statusCode,
+      statusMessage: session.statusMessage,
+      resType: session.resType,
+      sizeReq: session.sizeReq,
+      sizeRes: session.sizeRes,
+      durationMs: session.durationMs,
+      state: session.state,
+      error: session.error,
+      startedAt: session.startedAt
+    };
+  }
+
+  buildDetail(session) {
+    return {
+      ...this.buildSummary(session),
+      reqHeaders: session.reqHeaders,
+      resHeaders: session.resHeaders,
+      reqBodyText: session.reqBodyText,
+      resBodyText: session.resBodyText,
+      reqBodyHex: session.reqBody.length ? session.reqBody.toString('hex') : '',
+      resBodyHex: session.resBody.length ? session.resBody.toString('hex') : ''
+    };
+  }
+
+  _pushUpdate(session) {
+    this.emit('session-updated', this.buildSummary(session));
+  }
+
+  // ------------------------------------------------------------- 断点拦截
+
+  _awaitIntercept(session, stage) {
+    return new Promise((resolve) => {
+      this._pending.set(session.id, { stage, resolve });
+      this.emit('intercept', {
+        sessionId: session.id,
+        stage,
+        snapshot: this.buildDetail(session)
+      });
+    });
+  }
+
+  /**
+   * 界面对拦截会话作出裁决。
+   * @param {string} sessionId
+   * @param {{action:'forward'|'drop', request?:{headers:Array,body:string}, response?:{statusCode:number,headers:Array,body:string}}} decision
+   */
+  resolveIntercept(sessionId, decision) {
+    const pending = this._pending.get(sessionId);
+    if (!pending) return;
+    this._pending.delete(sessionId);
+    pending.resolve(decision);
+  }
+}
+
+module.exports = { MitmProxy };

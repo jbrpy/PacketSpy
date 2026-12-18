@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>截流 PacketSpy</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">截</div>
+      <div class="brand-text">
+        <div class="title">截流 <span>PacketSpy</span></div>
+        <div class="sub">本地全协议抓包 · HTTPS 解密 · 拦截 · 改包</div>
+      </div>
+    </div>
+
+    <nav class="view-switch" id="navSwitch">
+      <button class="nav-btn active" data-view="mitm">代理抓包</button>
+      <button class="nav-btn" data-view="sniffer">网卡抓包</button>
+      <button class="nav-btn" data-view="engine">抓包引擎</button>
+      <button class="nav-btn" data-view="settings">设置</button>
+    </nav>
+  </header>
+
+  <!-- ================= 代理抓包视图 ================= -->
+  <section class="view" id="viewMitm">
+    <div class="toolbar">
+      <label class="field">端口
+        <input id="port" type="number" min="1024" max="65535" value="8888">
+      </label>
+      <button id="toggleProxy" class="btn primary">启动代理</button>
+      <label class="chk" title="启动代理时自动设置系统代理，停止时还原"><input type="checkbox" id="autoProxy" checked> 系统代理</label>
+      <label class="chk" title="在请求发出前挂起，可查看与修改"><input type="checkbox" id="bpReq"> 请求断点</label>
+      <label class="chk" title="在响应返回前挂起，可查看与修改"><input type="checkbox" id="bpRes"> 响应断点</label>
+      <input id="filter" class="filter" type="text" placeholder="过滤 URL / 域名…">
+      <button id="clear" class="btn ghost">清空列表</button>
+    </div>
+
+    <div class="cert-banner" id="certBanner" hidden>
+      <div class="banner-text">
+        <span class="dot warn"></span>
+        <span>根证书尚未安装，HTTPS 加密流量将无法解密。安装后即可查看与修改明文请求/响应。</span>
+      </div>
+      <div class="banner-actions">
+        <button id="installCert" class="btn warn">安装根证书</button>
+        <button id="openFolder" class="btn ghost">证书目录</button>
+      </div>
+    </div>
+
+    <main class="main">
+      <section class="session-panel">
+        <table class="session-table">
+          <thead>
+            <tr>
+              <th>#</th><th>方法</th><th>域名</th><th>路径</th><th>状态</th>
+              <th>类型</th><th>请求</th><th>响应</th><th>耗时</th>
+            </tr>
+          </thead>
+          <tbody id="sessionRows">
+            <tr class="empty-row"><td colspan="9">暂无流量 —— 启动代理并将系统代理指向 127.0.0.1:8888</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="detail-panel">
+        <div class="detail-tabs" id="detailTabs">
+          <button class="tab active" data-tab="overview">概览</button>
+          <button class="tab" data-tab="reqHeaders">请求头</button>
+          <button class="tab" data-tab="reqBody">请求体</button>
+          <button class="tab" data-tab="resHeaders">响应头</button>
+          <button class="tab" data-tab="resBody">响应体</button>
+        </div>
+
+        <div class="intercept-bar" id="interceptBar" hidden>
+          <div class="intercept-info">
+            <span class="dot pause"></span>
+            <span id="interceptTitle">请求已挂起，等待处理</span>
+          </div>
+          <div class="intercept-actions">
+            <button id="btnForward" class="btn primary">放行（使用修改后内容）</button>
+            <button id="btnDrop" class="btn danger">丢弃请求</button>
+          </div>
+        </div>
+
+        <div class="detail-body" id="detailBody">
+          <div class="placeholder">选择左侧会话查看详情</div>
+        </div>
+      </section>
+    </main>
+  </section>
+
+  <!-- ================= 网卡抓包视图 ================= -->
+  <section class="view" id="viewSniffer" hidden>
+    <div class="driver-banner" id="sniffEngineHint" hidden>
+      <div class="banner-text">
+        <span class="dot warn"></span>
+        <span id="sniffHintText">未检测到可用的网卡捕获引擎。可使用 Npcap 图形安装或自研 PacketSpyCap，也可仅用代理抓 HTTP/HTTPS。</span>
+      </div>
+      <div class="banner-actions">
+        <button id="goEngine" class="btn warn">前往抓包引擎</button>
+      </div>
+    </div>
+
+    <main class="main">
+      <section class="session-panel" id="sniffPanel">
+        <div class="sniffer-toolbar">
+          <label class="field">网卡
+            <select id="ifaceSelect" class="filter"></select>
+          </label>
+          <button id="toggleSniffer" class="btn primary">开始嗅探</button>
+          <button id="clearSniffer" class="btn ghost">清空</button>
+          <span class="sniffer-hint" id="snifferHint">选择网卡后开始嗅探</span>
+        </div>
+        <table class="session-table">
+          <thead>
+            <tr>
+              <th>#</th><th>时间</th><th>协议</th><th>源地址:端口</th>
+              <th>目的地址:端口</th><th>长度</th><th>标志</th>
+            </tr>
+          </thead>
+          <tbody id="packetRows">
+            <tr class="empty-row"><td colspan="7">暂无报文 —— 选择网卡并点击「开始嗅探」</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="detail-panel">
+        <div class="detail-tabs">
+          <button class="tab active">报文详情</button>
+        </div>
+        <div class="detail-body" id="packetBody">
+          <div class="placeholder">选择左侧报文查看十六进制与内容</div>
+        </div>
+      </section>
+    </main>
+  </section>
+
+  <!-- ================= 抓包引擎视图 ================= -->
+  <section class="view" id="viewEngine" hidden>
+    <div class="page-scroll">
+      <div class="page-head">
+        <h2>抓包引擎</h2>
+        <p>三种方式可独立或组合使用。网卡层捕获到的 TLS 仍是密文；HTTPS 明文解密由「证书 + 代理」的中间人引擎提供。</p>
+      </div>
+
+      <div class="engine-grid">
+        <!-- 代理 -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="card-badge proxy">推荐</span>证书 + 代理</div>
+            <span class="state-pill" id="engProxyState">检测中…</span>
+          </div>
+          <p class="card-desc">安装本机自动生成的根证书并启动本地代理，即可解密浏览器与系统应用的 HTTP / HTTPS，支持拦截与改包。无需安装驱动，可作为降级方案。</p>
+          <div class="card-actions">
+            <button id="engGoProxy" class="btn primary">前往代理抓包</button>
+            <button id="engInstallCert" class="btn warn">安装根证书</button>
+          </div>
+        </div>
+
+        <!-- Npcap -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title"><span class="card-badge npcap">网卡</span>Npcap（图形安装）</div>
+            <span class="state-pill" id="engNpcapState">检测中…</span>
+          </div>
+          <p class="card-desc">捕获全部网卡的 TCP / UDP / ICMP 等原始报文。本软件不内置、不静默分发 Npcap；请从官网下载后运行官方图形安装向导，安装完成后点“重新检测”。</p>
+          <div class="card-actions">
+            <button id="engNpcapPick" class="btn primary">选择已下载的安装包</button>
+            <button id="engNpcapDownload" class="btn ghost">打开官网下载</button>
+            <button id="engRefresh" class="btn ghost">重新检测</button>
+          </div>
+        </div>
+
+        <!-- PacketSpyCap -->
+        <div class="card card-wide">
+          <div class="card-head">
+            <div class="card-title"><span class="card-badge pscap">高级</span>PacketSpyCap 自研驱动</div>
+            <span class="state-pill" id="engPsState">检测中…</span>
+          </div>
+          <p class="card-desc">随本软件提供的自有 NDIS 过滤驱动与读取器，用于全局网卡捕获。测试签名驱动需要 Windows 测试模式（testsigning）并关闭 Secure Boot；不适合分发给未做该配置的普通用户。</p>
+
+          <div class="sys-grid">
+            <div class="sys-item"><span class="k">测试模式 testsigning</span><span class="v" id="engTsState">—</span></div>
+            <div class="sys-item"><span class="k">Secure Boot</span><span class="v" id="engSbState">—</span></div>
+            <div class="sys-item"><span class="k">读取器 packetspy-reader</span><span class="v" id="engReaderState">—</span></div>
+          </div>
+
+          <div class="card-actions wrap">
+            <button id="engPsTestCert" class="btn ghost">1. 信任测试证书</button>
+            <button id="engPsTestsigning" class="btn warn">2. 开启测试模式（不自动重启）</button>
+            <button id="engPsInstall" class="btn primary">3. 安装 / 更新驱动</button>
+            <button id="engPsUninstall" class="btn danger">卸载驱动</button>
+            <button id="engPsFolder" class="btn ghost">驱动目录</button>
+          </div>
+
+          <details class="help-details">
+            <summary>Secure Boot 关闭 / 重新开启教程</summary>
+            <ol>
+              <li>开启测试模式前：重启进入 UEFI/BIOS（设置 → 恢复 → 高级启动 → UEFI 固件设置，或开机按 Del/F2），找到 <b>Secure Boot</b> 设为 <b>Disabled</b>，保存重启。</li>
+              <li>进入系统后点“开启测试模式”，再自行重启；桌面出现“测试模式”水印即生效。</li>
+              <li>安装/更新驱动时如火绒拦截，请选择放行；网卡会短暂重置。</li>
+              <li>恢复时：先“卸载驱动”，再以管理员执行 <code>bcdedit /set testsigning off</code> 并重启，然后回到 UEFI 把 Secure Boot 设回 <b>Enabled</b>。</li>
+            </ol>
+          </details>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 设置视图 ================= -->
+  <section class="view" id="viewSettings" hidden>
+    <div class="page-scroll">
+      <div class="page-head">
+        <h2>设置</h2>
+        <p>代理、证书与系统集成选项。</p>
+      </div>
+
+      <div class="settings-grid">
+        <div class="card">
+          <div class="card-title">代理与系统网络</div>
+          <div class="form-row">
+            <label class="field">监听端口
+              <input id="setPort" type="number" min="1024" max="65535" value="8888">
+            </label>
+            <label class="chk"><input type="checkbox" id="setAutoProxy" checked> 启动代理时自动设置系统代理</label>
+            <label class="chk"><input type="checkbox" id="setCaptureAll"> 抓包时绕过列表最小化（默认仅绕过本机/内网）</label>
+          </div>
+          <div class="sys-grid">
+            <div class="sys-item"><span class="k">系统代理状态</span><span class="v" id="setSysState">—</span></div>
+            <div class="sys-item"><span class="k">当前代理服务器</span><span class="v" id="setSysServer">—</span></div>
+          </div>
+          <div class="bypass-box">
+            <div class="k">默认直连绕过列表</div>
+            <code id="setBypass">—</code>
+          </div>
+          <div class="card-actions">
+            <button id="setProxySave" class="btn primary">保存代理设置</button>
+            <button id="setProxyRestore" class="btn warn">立即还原系统代理</button>
+            <button id="setProxyRefresh" class="btn ghost">刷新状态</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">根证书</div>
+            <span class="state-pill" id="setCertPill">—</span>
+          </div>
+          <pre class="cert-info" id="setCertInfo">—</pre>
+          <div class="card-actions wrap">
+            <button id="setCertInstall" class="btn primary">一键安装到当前用户根存储</button>
+            <button id="setCertManual" class="btn ghost">打开证书文件（手动导入）</button>
+            <button id="setCertFolder" class="btn ghost">证书目录</button>
+            <button id="setCertUninstall" class="btn danger">移除证书</button>
+          </div>
+          <details class="help-details" id="setCertDetailWrap" hidden>
+            <summary>安装诊断信息</summary>
+            <pre class="cert-info" id="setCertDetail"></pre>
+          </details>
+          <p class="card-note">Windows 会弹出系统安全确认框，这是系统防止静默安装根证书的机制，必须由你点击“是”。若一键安装失败，可用“手动导入”，选择“当前用户 → 受信任的根证书颁发机构”。</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">关于与数据</div>
+          <div class="sys-grid">
+            <div class="sys-item"><span class="k">软件版本</span><span class="v" id="setVersion">—</span></div>
+            <div class="sys-item"><span class="k">数据目录</span><span class="v" id="setDataDir">%APPDATA%\PacketSpy</span></div>
+          </div>
+          <div class="card-actions">
+            <button id="setOpenData" class="btn ghost">打开数据目录</button>
+            <button id="setOpenDriver" class="btn ghost">打开驱动目录</button>
+          </div>
+          <p class="card-note">网卡层原始报文为加密载荷；只有经本地 MITM 代理并信任根证书的 HTTP/HTTPS 流量会被解密展示。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 状态栏 -->
+  <footer class="statusbar">
+    <span id="statCount">会话 0</span>
+    <span id="statTraffic">上行 0 KB · 下行 0 KB</span>
+    <span id="statPending">待拦截 0</span>
+    <span id="statPackets">报文 0</span>
+    <span class="log" id="logLine">就绪</span>
+  </footer>
+
+  <!-- 首启模式向导 -->
+  <div class="modal-mask" id="wizardModal" hidden>
+    <div class="modal modal-wide">
+      <h2>选择抓包方式</h2>
+      <p>之后可随时在“抓包引擎”页更改。</p>
+      <div class="wizard-grid">
+        <button class="wizard-card" id="wizProxy">
+          <div class="wiz-title">证书 + 代理（推荐）</div>
+          <div class="wiz-desc">自动生成并安装根证书，解密 HTTP/HTTPS，支持拦截改包。无需驱动，适合大多数网页与接口调试。</div>
+        </button>
+        <button class="wizard-card" id="wizDriver">
+          <div class="wiz-title">驱动全局捕获（高级）</div>
+          <div class="wiz-desc">使用 Npcap 图形安装或自研 PacketSpyCap，捕获整机 TCP/UDP/ICMP 原始报文；自研驱动需测试模式。</div>
+        </button>
+      </div>
+      <div class="modal-actions">
+        <button id="wizSkip" class="btn ghost">先看看，稍后选择</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 证书安装模态框 -->
+  <div class="modal-mask" id="certModal" hidden>
+    <div class="modal">
+      <h2>安装根证书以解密 HTTPS 流量</h2>
+      <p>本工具首次运行会在本机自动生成自签根证书。安装到当前用户的
+        <b>受信任的根证书颁发机构</b>后，浏览器与系统才会信任动态签发的站点证书。</p>
+      <pre id="certInfo" class="cert-info"></pre>
+      <details class="help-details" id="certModalDetailWrap" hidden>
+        <summary>安装诊断信息</summary>
+        <pre id="certModalDetail" class="cert-info"></pre>
+      </details>
+      <div class="modal-actions">
+        <button id="modalManual" class="btn ghost">手动导入</button>
+        <button id="modalInstall" class="btn warn">一键安装</button>
+        <button id="modalLater" class="btn ghost">稍后</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
