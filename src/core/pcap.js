@@ -466,7 +466,8 @@ class RawSniffer extends EventEmitter {
       length: record.length,
       origLen,
       flags: [],
-      hex: record.toString('hex'),
+      // 原始帧先保留为 Buffer，hex 延迟到用户查看详情时再计算，避免高流量下每帧转字符串。
+      raw: Buffer.from(record),
       payloadOffset: 14,
       payloadLen: 0,
       detail: ''
@@ -538,10 +539,11 @@ class RawSniffer extends EventEmitter {
   getPacket(id) {
     const p = this.packets.get(id);
     if (!p) return null;
-    const previewHex = p.hex.slice(0, 64);
+    const hex = p.hex || (p.raw ? p.raw.toString('hex') : '');
+    const previewHex = hex.slice(0, 64);
     return {
       ...this.buildSummary(p),
-      hex: p.hex,
+      hex,
       previewHex,
       payloadOffset: p.payloadOffset,
       payloadLen: p.payloadLen,

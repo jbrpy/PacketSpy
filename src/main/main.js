@@ -23,7 +23,12 @@ function bootLog(msg) {
     fs.appendFileSync(bootLogPath, `${new Date().toISOString()} ${msg}\n`);
   } catch { /* 忽略 */ }
 }
-bootLog('main.js 已加载');
+const APP_VERSION = (() => { try { return app.getVersion(); } catch { return 'unknown'; } })();
+bootLog(`main.js 已加载 v${APP_VERSION}`);
+// 正常进程退出一定会留下 code；若崩溃后没有这行，说明是被外部强杀或原生层直接终止。
+process.on('exit', (code) => {
+  try { fs.appendFileSync(bootLogPath, `${new Date().toISOString()} process exit code=${code}\n`); } catch { /* 忽略 */ }
+});
 
 const DEFAULT_SETTINGS = {
   port: 8888,
@@ -50,6 +55,8 @@ let systemProxy = null;
 let sniffer = null;
 let store = null;
 let settings = { ...DEFAULT_SETTINGS };
+// 渲染进程异常销毁时置位，window-all-closed 据此重建窗口而不是让整个代理/抓包进程退出。
+let rendererGone = false;
 
 function syncProxySettings() {
   if (!proxy) return;
@@ -68,6 +75,26 @@ function buildEngine(port) {
   proxy.on('intercept', (d) => win && win.webContents.send('intercept', d));
   proxy.on('intercept-done', (d) => win && win.webContents.send('intercept:done', d));
   proxy.on('log', (t) => win && win.webContents.send('log', t));
+}
+
+// 网卡报文跨进程批量上报：高流量时避免每帧一条 IPC 把主进程/渲染进程打爆。
+const packetBatch = [];
+let packetBatchTimer = null;
+function flushPacketBatch() {
+  packetBatchTimer = null;
+  if (!packetBatch.length) return;
+  if (!win || win.isDestroyed()) { packetBatch.length = 0; return; }
+  const batch = packetBatch.splice(0, packetBatch.length);
+  try { win.webContents.send('sniffer:packets', batch); } catch { /* 忽略 */ }
+}
+function queuePacketBatch(p) {
+  packetBatch.push(p);
+  if (packetBatch.length >= 300) {
+    if (packetBatchTimer) { clearTimeout(packetBatchTimer); packetBatchTimer = null; }
+    flushPacketBatch();
+  } else if (!packetBatchTimer) {
+    packetBatchTimer = setTimeout(flushPacketBatch, 120);
+  }
 }
 
 function createWindow() {
@@ -94,15 +121,28 @@ function createWindow() {
   // 渲染进程崩溃 / 内存溢出时记录并尝试自动恢复，而不是让整个窗口消失。
   let reloads = 0;
   win.webContents.on('render-process-gone', (_e, details) => {
+    rendererGone = true;
     bootLog(`render-process-gone reason=${details.reason} exit=${details.exitCode}`);
-    if ((details.reason === 'crashed' || details.reason === 'oom') && reloads < 2) {
+    if (reloads < 3) {
       reloads++;
       setTimeout(() => {
-        try { if (win && !win.isDestroyed()) win.webContents.reload(); } catch (err) { bootLog(`恢复渲染失败: ${err.message}`); }
+        try {
+          if (win && !win.isDestroyed()) {
+            win.webContents.reload();
+            rendererGone = false;
+          } else {
+            createWindow();
+            rendererGone = false;
+          }
+        } catch (err) {
+          bootLog(`恢复渲染失败: ${err.message}`);
+          try { createWindow(); } catch (e2) { bootLog(`重建窗口失败: ${e2.message}`); }
+        }
       }, 800);
     }
   });
-  win.on('closed', () => { win = null; });
+  win.webContents.on('unresponsive', () => bootLog('渲染进程无响应（可能在处理超大报文/断点）'));
+  win.on('closed', () => { bootLog('主窗口 closed'); win = null; });
 }
 
 app.whenReady().then(() => {
@@ -119,8 +159,8 @@ app.whenReady().then(() => {
 
     systemProxy = new SystemProxy(dataDir);
     sniffer = new RawSniffer();
-    sniffer.on('packet', (p) => win && win.webContents.send('sniffer:packet', p));
-    sniffer.on('log', (t) => win && win.webContents.send('sniffer:log', t));
+    sniffer.on('packet', (p) => queuePacketBatch(p));
+    sniffer.on('log', (t) => { bootLog(`[sniffer] ${t}`); win && win.webContents.send('sniffer:log', t); });
 
     createWindow();
     app.on('activate', () => {
@@ -147,10 +187,11 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    }
+    // 旧窗口可能已在渲染崩溃中销毁但进程仍在：此时直接重建，而不是点图标毫无反应。
+    if (!win) { createWindow(); return; }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
   });
 }
 
@@ -161,25 +202,48 @@ let cleaned = false;
  * 统一清理：停止 MITM 代理、关闭 wpcap/dumpcap 抓包句柄、还原系统代理。
  * 注意：不会停止或卸载 Npcap 系统驱动服务——它是共享的系统组件，
  * 关闭本程序只需释放抓包句柄；系统代理必须还原，否则退出后无法上网。
+ * 任何一步卡住都不允许无限等待：最多 5 秒后强制退出，避免窗口消失后进程残留。
  */
 async function shutdown() {
   if (cleaned) return;
   cleaned = true;
-  try { if (proxy) proxy.stop(); } catch (e) { bootLog(`停止代理异常: ${e.message}`); }
-  try { if (sniffer) sniffer.stop(); } catch (e) { bootLog(`停止抓包异常: ${e.message}`); }
-  try { if (systemProxy) await systemProxy.restore(); } catch (e) { bootLog(`还原代理异常: ${e.message}`); }
+  bootLog('shutdown 开始：停止代理/网卡并还原系统代理');
+  const tasks = [
+    Promise.resolve().then(() => { if (proxy) proxy.stop(); }).catch((e) => bootLog(`停止代理异常: ${e.message}`)),
+    Promise.resolve().then(() => { if (sniffer) sniffer.stop(); }).catch((e) => bootLog(`停止抓包异常: ${e.message}`)),
+    Promise.resolve().then(() => { if (systemProxy) return systemProxy.restore(); }).catch((e) => bootLog(`还原代理异常: ${e.message}`))
+  ];
+  let timer = null;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 5000); });
+  await Promise.race([Promise.all(tasks), timeout]);
+  if (timer) clearTimeout(timer);
+  bootLog('shutdown 结束');
 }
 
-app.on('before-quit', async (e) => {
-  if (shuttingDown) return;
+app.on('before-quit', (e) => {
+  // 始终阻止默认退出，等异步清理完成后用 app.exit 强制结束；shuttingDown 用于防重入。
   e.preventDefault();
+  bootLog(`before-quit shuttingDown=${shuttingDown}`);
+  if (shuttingDown) return;
   shuttingDown = true;
-  await shutdown();
-  app.exit(0);
+  shutdown().finally(() => {
+    bootLog('清理完成，app.exit(0)');
+    app.exit(0);
+  });
 });
 
+app.on('will-quit', () => bootLog('will-quit'));
+
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  bootLog(`window-all-closed rendererGone=${rendererGone} shuttingDown=${shuttingDown}`);
+  if (process.platform === 'darwin') return;
+  // 渲染崩溃导致窗口销毁、且不是正常退出流程时：重建窗口，保留后台代理与抓包。
+  if (rendererGone && !shuttingDown) {
+    rendererGone = false;
+    setTimeout(() => { if (!win && !shuttingDown) createWindow(); }, 400);
+    return;
+  }
+  app.quit();
 });
 
 // ------------------------------------------------------------- 初始化 / 设置
@@ -245,6 +309,7 @@ ipcMain.handle('cert:openFolder', () => shell.openPath(dataDir));
 
 ipcMain.handle('proxy:start', async (_e, port) => {
   const p = Number(port) || settings.port;
+  bootLog(`IPC proxy:start port=${p} autoSystemProxy=${settings.autoSystemProxy}`);
   if (p !== settings.port) {
     settings.port = p;
     if (store) store.set({ port: p });
@@ -252,21 +317,30 @@ ipcMain.handle('proxy:start', async (_e, port) => {
   }
   try {
     await proxy.start();
+    bootLog('proxy.start 成功，开始监听');
   } catch (err) {
+    bootLog(`proxy.start 失败: ${err.message}`);
     return { running: false, port: settings.port, error: err.message };
   }
+  // 系统代理写入 + WinINET 广播可能耗时数秒，放到后台执行，不阻塞界面进入“运行中”。
   if (settings.autoSystemProxy) {
-    await systemProxy
+    systemProxy
       .enable('127.0.0.1', settings.port, { captureAll: !!settings.captureAll })
+      .then(() => bootLog('系统代理已指向 127.0.0.1:' + settings.port))
       .catch((err) => bootLog(`系统代理设置失败: ${err.message}`));
   }
-  return { running: proxy.running, port: settings.port, systemProxy: await systemProxy.status() };
+  let sysStatus = null;
+  try { sysStatus = await systemProxy.status(); } catch { /* 忽略 */ }
+  return { running: proxy.running, port: settings.port, systemProxy: sysStatus };
 });
 
 ipcMain.handle('proxy:stop', async () => {
-  if (proxy) proxy.stop();
-  await systemProxy.restore().catch(() => { /* 忽略 */ });
-  return { running: false, port: settings.port, systemProxy: await systemProxy.status() };
+  bootLog('IPC proxy:stop');
+  try { if (proxy) proxy.stop(); } catch (e) { bootLog(`proxy.stop 异常: ${e.message}`); }
+  await systemProxy.restore().catch((err) => bootLog(`还原系统代理失败: ${err.message}`));
+  let sysStatus = null;
+  try { sysStatus = await systemProxy.status(); } catch { /* 忽略 */ }
+  return { running: false, port: settings.port, systemProxy: sysStatus };
 });
 
 ipcMain.handle('proxy:restore', async () => {
@@ -333,8 +407,23 @@ ipcMain.handle('engine:pickDumpcap', async () => {
 // ------------------------------------------------------------- 网卡嗅探
 
 ipcMain.handle('sniffer:interfaces', () => sniffer.listInterfaces());
-ipcMain.handle('sniffer:start', (_e, iface) => ({ started: sniffer.start(iface), running: sniffer.running }));
-ipcMain.handle('sniffer:stop', () => { sniffer.stop(); return { running: false }; });
+ipcMain.handle('sniffer:start', (_e, iface) => {
+  try {
+    bootLog(`IPC sniffer:start iface=${iface}`);
+    const started = sniffer.start(iface);
+    bootLog(`sniffer.start=${started} running=${sniffer.running} engine=${sniffer.engine}`);
+    return { started, running: sniffer.running };
+  } catch (err) {
+    bootLog(`sniffer:start 抛出异常: ${err.stack || err.message}`);
+    return { started: false, running: false, error: err.message };
+  }
+});
+ipcMain.handle('sniffer:stop', () => {
+  bootLog('IPC sniffer:stop');
+  try { if (packetBatchTimer) { clearTimeout(packetBatchTimer); packetBatchTimer = null; } flushPacketBatch(); } catch { /* 忽略 */ }
+  try { sniffer.stop(); } catch (e) { bootLog(`sniffer.stop 异常: ${e.message}`); }
+  return { running: false };
+});
 ipcMain.handle('sniffer:list', () => sniffer.listPackets());
 ipcMain.handle('sniffer:detail', (_e, id) => sniffer.getPacket(id));
 ipcMain.handle('sniffer:clear', () => { sniffer.clear(); return true; });

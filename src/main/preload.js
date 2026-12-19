@@ -51,5 +51,6 @@ contextBridge.exposeInMainWorld('api', {
   onInterceptDone: (cb) => ipcRenderer.on('intercept:done', (_e, d) => cb(d)),
   onLog: (cb) => ipcRenderer.on('log', (_e, t) => cb(t)),
   onSnifferPacket: (cb) => ipcRenderer.on('sniffer:packet', (_e, p) => cb(p)),
+  onSnifferPackets: (cb) => ipcRenderer.on('sniffer:packets', (_e, arr) => cb(arr)),
   onSnifferLog: (cb) => ipcRenderer.on('sniffer:log', (_e, t) => cb(t))
 });

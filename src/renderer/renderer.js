@@ -604,13 +604,16 @@ $('packetRows').addEventListener('contextmenu', async (e) => {
   ]);
 });
 
-window.api.onSnifferPacket((p) => {
-  if (p && p.id != null) {
-    state.packetBuffer.push(p);
-    if (state.packetBuffer.length > 2000) state.packetBuffer.splice(0, state.packetBuffer.length - 2000);
-    schedulePacketFlush();
+function ingestPackets(list) {
+  if (!Array.isArray(list)) return;
+  for (const p of list) {
+    if (p && p.id != null) state.packetBuffer.push(p);
   }
-});
+  if (state.packetBuffer.length > 2000) state.packetBuffer.splice(0, state.packetBuffer.length - 2000);
+  schedulePacketFlush();
+}
+window.api.onSnifferPacket((p) => ingestPackets([p]));
+window.api.onSnifferPackets((arr) => ingestPackets(arr));
 window.api.onSnifferLog((t) => setLog(t));
 
 // ------------------------------------------------------------ 清空
@@ -688,11 +691,23 @@ async function loadInterfaces() {
 }
 
 $('toggleCapture').addEventListener('click', async () => {
-  if (state.proxyRunning || state.sniffRunning) await stopAll();
-  else await startAll();
+  // 启动网卡/写系统代理可能耗时数秒，期间忽略重复点击，避免 start/stop 交错把连接打乱。
+  if (state.busy) return;
+  state.busy = true;
+  const btn = $('toggleCapture');
+  btn.disabled = true;
+  try {
+    if (state.proxyRunning || state.sniffRunning) await stopAll();
+    else await startAll();
+  } finally {
+    state.busy = false;
+    btn.disabled = false;
+    updateCaptureUi();
+  }
 });
 
 async function startAll() {
+  setLog('正在启动代理与网卡采集…');
   const port = Number($('port').value) || 8888;
   state.settings = await window.api.saveSettings({
     port,
