@@ -48,6 +48,7 @@ contextBridge.exposeInMainWorld('api', {
   // 事件
   onSession: (cb) => ipcRenderer.on('session-updated', (_e, s) => cb(s)),
   onIntercept: (cb) => ipcRenderer.on('intercept', (_e, d) => cb(d)),
+  onInterceptDone: (cb) => ipcRenderer.on('intercept:done', (_e, d) => cb(d)),
   onLog: (cb) => ipcRenderer.on('log', (_e, t) => cb(t)),
   onSnifferPacket: (cb) => ipcRenderer.on('sniffer:packet', (_e, p) => cb(p)),
   onSnifferLog: (cb) => ipcRenderer.on('sniffer:log', (_e, t) => cb(t))

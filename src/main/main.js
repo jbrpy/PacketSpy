@@ -66,6 +66,7 @@ function buildEngine(port) {
   syncProxySettings();
   proxy.on('session-updated', (s) => win && win.webContents.send('session-updated', s));
   proxy.on('intercept', (d) => win && win.webContents.send('intercept', d));
+  proxy.on('intercept-done', (d) => win && win.webContents.send('intercept:done', d));
   proxy.on('log', (t) => win && win.webContents.send('log', t));
 }
 
@@ -89,6 +90,18 @@ function createWindow() {
   win.webContents.on('did-finish-load', () => bootLog('渲染页加载完成'));
   win.webContents.on('did-fail-load', (_e, code, desc, url) => bootLog(`渲染页加载失败 ${code} ${desc} ${url}`));
   win.webContents.on('console-message', (_e, level, message) => bootLog(`[renderer] ${message}`));
+
+  // 渲染进程崩溃 / 内存溢出时记录并尝试自动恢复，而不是让整个窗口消失。
+  let reloads = 0;
+  win.webContents.on('render-process-gone', (_e, details) => {
+    bootLog(`render-process-gone reason=${details.reason} exit=${details.exitCode}`);
+    if ((details.reason === 'crashed' || details.reason === 'oom') && reloads < 2) {
+      reloads++;
+      setTimeout(() => {
+        try { if (win && !win.isDestroyed()) win.webContents.reload(); } catch (err) { bootLog(`恢复渲染失败: ${err.message}`); }
+      }, 800);
+    }
+  });
   win.on('closed', () => { win = null; });
 }
 
@@ -120,6 +133,14 @@ app.whenReady().then(() => {
 });
 
 app.on('uncaughtException', (err) => bootLog(`uncaughtException: ${err.stack || err.message}`));
+// 高并发代理下未捕获的 Promise 拒绝在新版 Node/Electron 中可能直接终止进程，
+// 这里仅记录，不让单次连接异常拖垮整个抓包程序。
+process.on('unhandledRejection', (reason) => {
+  bootLog(`unhandledRejection: ${reason && reason.stack ? reason.stack : reason}`);
+});
+app.on('child-process-gone', (_e, details) => {
+  bootLog(`child-process-gone type=${details.type} reason=${details.reason} exit=${details.exitCode}`);
+});
 
 // 单实例：避免多开同时改系统代理 / 抢占网卡句柄。
 if (!app.requestSingleInstanceLock()) {

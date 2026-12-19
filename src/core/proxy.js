@@ -60,6 +60,10 @@ function isUpgradeRequest(headers) {
   return /(?:^|,)\s*upgrade\s*(?:,|$)/.test(connection);
 }
 
+// 断点保护：避免用户不操作或页面大量并发时连接/内存无限堆积导致卡死或退出。
+const INTERCEPT_TIMEOUT_MS = 120000; // 单个拦截最长挂起 2 分钟，超时自动原样放行
+const MAX_PENDING_INTERCEPTS = 24;    // 同时挂起的请求/响应上限，超出的新流量直接放行
+
 function nextData(sock) {
   return new Promise((resolve, reject) => {
     const onChunk = (chunk) => {
@@ -308,6 +312,7 @@ class MitmProxy extends EventEmitter {
 
   async _onClient(sock) {
     this._clients.add(sock);
+    sock.on('error', () => { try { sock.destroy(); } catch { /* 忽略 */ } });
     sock.on('close', () => this._clients.delete(sock));
 
     let head;
@@ -425,16 +430,20 @@ class MitmProxy extends EventEmitter {
     let reqHeaders = head.headers.map((h) => ({ ...h }));
     let finalReqBody = reqBodyDecoded;
     if (this.breakOnRequest && this._breakAllowed(session)) {
-      const decision = await this._awaitIntercept(session, 'request');
-      if (!decision || decision.action === 'drop') {
-        session.state = 'dropped';
-        session.error = '请求被手动丢弃';
-        this._pushUpdate(session);
-        return sock.destroy();
-      }
-      if (decision.request) {
-        if (decision.request.headers) reqHeaders = decision.request.headers;
-        if (decision.request.body !== undefined) finalReqBody = Buffer.from(decision.request.body, 'utf8');
+      if (this._pending.size >= MAX_PENDING_INTERCEPTS) {
+        this.emit('log', `挂起拦截已达上限 ${MAX_PENDING_INTERCEPTS}，本次自动放行：${session.host}${session.path}`);
+      } else {
+        const decision = await this._awaitIntercept(session, 'request', sock);
+        if (!decision || decision.action === 'drop') {
+          session.state = decision && decision.clientClosed ? 'canceled' : 'dropped';
+          session.error = decision && decision.clientClosed ? '客户端已断开' : '请求被手动丢弃';
+          this._pushUpdate(session);
+          return sock.destroy();
+        }
+        if (decision.request) {
+          if (decision.request.headers) reqHeaders = decision.request.headers;
+          if (decision.request.body !== undefined) finalReqBody = Buffer.from(decision.request.body, 'utf8');
+        }
       }
     }
     this._applyRequest(session, reqHeaders, finalReqBody);
@@ -496,17 +505,21 @@ class MitmProxy extends EventEmitter {
     let resHeaders = resHead.headers.map((h) => ({ ...h }));
     let finalResBody = resBody;
     if (this.breakOnResponse && this._breakAllowed(session)) {
-      const decision = await this._awaitIntercept(session, 'response');
-      if (!decision || decision.action === 'drop') {
-        session.state = 'dropped';
-        session.error = '响应被手动丢弃';
-        this._pushUpdate(session);
-        return sock.destroy();
-      }
-      if (decision.response) {
-        if (decision.response.statusCode !== undefined) session.statusCode = decision.response.statusCode;
-        if (decision.response.headers) resHeaders = decision.response.headers;
-        if (decision.response.body !== undefined) finalResBody = Buffer.from(decision.response.body, 'utf8');
+      if (this._pending.size >= MAX_PENDING_INTERCEPTS) {
+        this.emit('log', `挂起拦截已达上限 ${MAX_PENDING_INTERCEPTS}，响应自动放行：${session.host}${session.path}`);
+      } else {
+        const decision = await this._awaitIntercept(session, 'response', sock);
+        if (!decision || decision.action === 'drop') {
+          session.state = decision && decision.clientClosed ? 'canceled' : 'dropped';
+          session.error = decision && decision.clientClosed ? '客户端已断开' : '响应被手动丢弃';
+          this._pushUpdate(session);
+          return sock.destroy();
+        }
+        if (decision.response) {
+          if (decision.response.statusCode !== undefined) session.statusCode = decision.response.statusCode;
+          if (decision.response.headers) resHeaders = decision.response.headers;
+          if (decision.response.body !== undefined) finalResBody = Buffer.from(decision.response.body, 'utf8');
+        }
       }
     }
     this._applyResponse(session, session.statusCode, session.statusMessage, resHeaders, finalResBody);
@@ -726,9 +739,32 @@ class MitmProxy extends EventEmitter {
 
   // ------------------------------------------------------------- 断点拦截
 
-  _awaitIntercept(session, stage) {
+  _awaitIntercept(session, stage, sock) {
     return new Promise((resolve) => {
-      this._pending.set(session.id, { stage, resolve });
+      let settled = false;
+      let timer = null;
+
+      const finish = (decision, reason) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (sock) { try { sock.removeListener('close', onClose); } catch { /* 忽略 */ } }
+        this._pending.delete(session.id);
+        this.emit('intercept-done', { sessionId: session.id, stage, reason: reason || 'resolve' });
+        resolve(decision);
+      };
+      const onClose = () => finish({ action: 'drop', clientClosed: true }, 'client-close');
+
+      // 超时兜底：用户长时间不处理时自动放行，避免连接与内存堆积。
+      timer = setTimeout(() => {
+        this.emit('log', `拦截等待超时（${INTERCEPT_TIMEOUT_MS / 1000}s），自动放行：${session.host}${session.path}`);
+        finish({ action: 'forward', timeout: true }, 'timeout');
+      }, INTERCEPT_TIMEOUT_MS);
+
+      // 客户端断开（关页面/取消请求）时立即结束等待，避免协程与 socket 泄漏。
+      if (sock && typeof sock.once === 'function') sock.once('close', onClose);
+
+      this._pending.set(session.id, { stage, resolve: (d) => finish(d, 'user') });
       this.emit('intercept', {
         sessionId: session.id,
         stage,

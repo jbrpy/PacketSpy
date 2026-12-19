@@ -106,6 +106,16 @@ function hexView(hex) {
 }
 function setLog(text) { if (text) $('logLine').textContent = text; }
 
+/** Map 按插入顺序淘汰最旧条目，避免长时间抓包时渲染进程内存无限增长。 */
+function pruneMap(map, max) {
+  if (map.size <= max) return;
+  let remove = map.size - max;
+  for (const key of map.keys()) {
+    if (remove-- <= 0) break;
+    map.delete(key);
+  }
+}
+
 // ------------------------------------------------------------ 导航
 document.querySelectorAll('.nav-item').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -260,6 +270,17 @@ $('sessionRows').addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-id]');
   if (tr) selectSession(tr.dataset.id);
 });
+// 双击被挂起的会话直接打开编辑窗口（手动入口之一）。
+$('sessionRows').addEventListener('dblclick', (e) => {
+  const tr = e.target.closest('tr[data-id]');
+  if (tr && state.pending.has(tr.dataset.id)) openEditor(tr.dataset.id);
+});
+
+function openFirstPending() {
+  const id = state.pending.keys().next().value;
+  if (!id) return;
+  selectSession(id).then(() => openEditor(id));
+}
 
 function showHttpTabs() {
   state.detailKind = 'http';
@@ -354,9 +375,12 @@ $('detailBody').addEventListener('click', (e) => {
 });
 $('btnReopenEditor').addEventListener('click', () => {
   if (state.editingId) { $('editorModal').hidden = false; return; }
-  const first = state.pending.keys().next().value;
-  if (first) openEditor(first);
+  openFirstPending();
 });
+// 底部“待拦截 N”也可点击，打开最早挂起的会话。
+$('statPending').style.cursor = 'pointer';
+$('statPending').title = '点击打开最早被挂起的请求';
+$('statPending').addEventListener('click', openFirstPending);
 
 // ------------------------------------------------------------ 拦截弹窗
 function headersToText(headers) {
@@ -426,9 +450,24 @@ $('btnEditDrop').addEventListener('click', () => resolveEditor('drop'));
 $('btnEditClose').addEventListener('click', closeEditorOnly);
 
 window.api.onIntercept((data) => {
+  // 不自动弹出改包窗口：仅在列表高亮、累计“待拦截”，由用户自行点开。
   state.pending.set(data.sessionId, { stage: data.stage, snapshot: data.snapshot });
   renderSessionList();
-  if ($('editorModal').hidden) openEditor(data.sessionId);
+  if (state.selectedSession === data.sessionId && state.detailKind === 'http') {
+    renderDetail(data.snapshot);
+  }
+});
+
+// 超时自动放行 / 客户端断开 / 已裁决后，主进程通知清除挂起标记。
+window.api.onInterceptDone((data) => {
+  if (!data || !state.pending.has(data.sessionId)) return;
+  state.pending.delete(data.sessionId);
+  renderSessionList();
+  if (state.selectedSession === data.sessionId && state.detailKind === 'http') {
+    window.api.getSession(data.sessionId).then((d) => {
+      if (d && state.selectedSession === data.sessionId && state.detailKind === 'http') renderDetail(d);
+    });
+  }
 });
 
 // ------------------------------------------------------------ 右键菜单
@@ -497,6 +536,7 @@ function flushPackets() {
     state.packetBuffer.forEach((p) => state.packets.set(p.id, p));
     state.packetBuffer = [];
   }
+  pruneMap(state.packets, 4000);
   const all = [...state.packets.values()].sort((a, b) => (a.seq || 0) - (b.seq || 0));
   const shown = all.slice(-RENDER_PACKET_LIMIT);
   $('cntPkt').textContent = all.length;
@@ -827,6 +867,7 @@ $('setOpenData').addEventListener('click', () => window.api.openCertFolder());
 // ------------------------------------------------------------ 会话事件
 window.api.onSession((s) => {
   state.sessions.set(s.id, s);
+  pruneMap(state.sessions, 2400);
   scheduleListRender();
   if (state.selectedSession === s.id && state.detailKind === 'http' && !state.editingId) {
     clearTimeout(state.detailTimer);
