@@ -61,8 +61,8 @@ function isUpgradeRequest(headers) {
 }
 
 // 断点保护：避免用户不操作或页面大量并发时连接/内存无限堆积导致卡死或退出。
-const INTERCEPT_TIMEOUT_MS = 120000; // 单个拦截最长挂起 2 分钟，超时自动原样放行
-const MAX_PENDING_INTERCEPTS = 24;    // 同时挂起的请求/响应上限，超出的新流量直接放行
+const INTERCEPT_TIMEOUT_MS = 300000; // 单个拦截最长挂起 5 分钟，超时自动原样放行
+const MAX_PENDING_INTERCEPTS = 64;    // 同时挂起的请求/响应上限，超出的新流量直接放行
 
 function nextData(sock) {
   return new Promise((resolve, reject) => {
@@ -768,6 +768,8 @@ class MitmProxy extends EventEmitter {
       this.emit('intercept', {
         sessionId: session.id,
         stage,
+        timeoutMs: INTERCEPT_TIMEOUT_MS,
+        expiresAt: Date.now() + INTERCEPT_TIMEOUT_MS,
         snapshot: this.buildDetail(session)
       });
     });

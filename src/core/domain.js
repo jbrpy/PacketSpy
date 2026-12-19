@@ -99,12 +99,14 @@
 
   /**
    * 断点模式：该会话是否应被拦截。
-   * 仅在填写了过滤域名时生效，且只拦截域名族 / Referer 关联的请求；
-   * 过滤词为空时不拦截，避免误挂起整机全部流量导致网页无法打开。
+   * - 填写了过滤词：只拦截域名族 / Referer 关联的请求；
+   * - 过滤词为空：断点开关开启时拦截全部 HTTP(S) 会话（全局断点）。
+   * 调用方（proxy）已先判断 breakOnRequest/breakOnResponse 总开关，
+   * 因此这里的“空过滤=全部”不会在用户未开启断点时误挂起流量。
    */
   function shouldBreak(session, filter) {
     const q = String(filter || '').trim();
-    if (!q) return false;
+    if (!q) return true;
     return sessionMatches(session, q);
   }
 

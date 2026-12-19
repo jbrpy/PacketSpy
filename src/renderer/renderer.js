@@ -327,15 +327,8 @@ function bodyBlock(d, which) {
 }
 
 function renderDetail(d) {
-  const bar = $('interceptBar');
-  const pend = state.pending.get(d.id);
-  if (pend) {
-    bar.hidden = false;
-    $('interceptTitle').textContent = pend.stage === 'request' ? '该请求已被断点挂起，可在弹窗中修改后放行' : '该响应已被断点挂起，可在弹窗中修改后放行';
-  } else {
-    bar.hidden = true;
-  }
-
+  // 拦截工具条由 renderInterceptQueue() 按整个挂起队列统一渲染，
+  // 不再随当前选中会话显示/隐藏，避免切换会话时队列条消失。
   const tab = state.detailTab;
   let html = '';
   if (tab === 'overview') {
@@ -372,10 +365,6 @@ $('detailBody').addEventListener('click', (e) => {
   if (!hx || !state.selectedSession) return;
   state.bodyHex = hx.dataset.hex === '1';
   window.api.getSession(state.selectedSession).then((d) => d && renderDetail(d));
-});
-$('btnReopenEditor').addEventListener('click', () => {
-  if (state.editingId) { $('editorModal').hidden = false; return; }
-  openFirstPending();
 });
 // 底部“待拦截 N”也可点击，打开最早挂起的会话。
 $('statPending').style.cursor = 'pointer';
@@ -417,42 +406,147 @@ function closeEditorOnly() {
   state.editingId = null;
   state.editingStage = null;
 }
+function pendingLabel(id, p) {
+  const d = (p && p.snapshot) || {};
+  const stage = p && p.stage === 'response' ? '响应' : '请求';
+  const host = d.host || '';
+  const path = (d.path || d.url || '').slice(0, 46);
+  return `${stage} · ${d.method || ''} ${host}${path}`.trim();
+}
+
+/** 当前拦截工具条 / 弹窗正在操作的挂起会话 id。 */
+function currentPendingId() {
+  const q = $('interceptQueue');
+  if (q && q.value && state.pending.has(q.value)) return q.value;
+  if (state.editingId && state.pending.has(state.editingId)) return state.editingId;
+  return state.pending.keys().next().value || null;
+}
+
+/** 渲染底部拦截工具条与队列下拉；只要还有挂起包就保持显示。 */
+function renderInterceptQueue() {
+  const bar = $('interceptBar');
+  const sel = $('interceptQueue');
+  if (!bar || !sel) return;
+  const ids = [...state.pending.keys()];
+
+  if (!ids.length) {
+    bar.hidden = true;
+    sel.innerHTML = '';
+    return;
+  }
+
+  let preferred = state.editingId
+    || (state.pending.has(state.selectedSession) ? state.selectedSession : null)
+    || sel.value
+    || ids[0];
+  if (!state.pending.has(preferred)) preferred = ids[0];
+
+  sel.innerHTML = ids.map((id) => {
+    const p = state.pending.get(id);
+    return `<option value="${escapeHtml(id)}"${id === preferred ? ' selected' : ''}>${escapeHtml(pendingLabel(id, p))}</option>`;
+  }).join('');
+
+  const p = state.pending.get(preferred);
+  $('interceptTitle').textContent = p && p.stage === 'response'
+    ? '响应已挂起，可修改后放行'
+    : '请求已挂起，可修改后放行';
+  bar.hidden = false;
+}
+
+/** 统一裁决：通知主进程、更新本地队列与详情；编辑器/右键/工具条共用。 */
+async function decide(id, decision) {
+  if (!id || !state.pending.has(id)) {
+    if (state.editingId === id) closeEditorOnly();
+    return;
+  }
+  try {
+    await window.api.resolveIntercept(id, decision);
+  } catch (e) {
+    setLog(`裁决失败：${e.message || e}`);
+    return;
+  }
+  state.pending.delete(id);
+  if (state.editingId === id) closeEditorOnly();
+  renderSessionList();
+  renderInterceptQueue();
+  if (state.selectedSession === id) {
+    const d = await window.api.getSession(id);
+    if (d) renderDetail(d);
+  }
+}
+
 async function resolveEditor(action) {
   const id = state.editingId;
   const stage = state.editingStage;
   if (!id) { $('editorModal').hidden = true; return; }
 
   if (action === 'drop') {
-    await window.api.resolveIntercept(id, { action: 'drop' });
-  } else if (action === 'passthrough') {
-    await window.api.resolveIntercept(id, { action: 'forward' });
-  } else {
-    const headers = parseHeaders($('editorHeaders').value);
-    const body = $('editorBody').value;
-    const decision = { action: 'forward' };
-    if (stage === 'request') decision.request = { headers, body };
-    else {
-      decision.response = { statusCode: Number($('editorStatus').value) || undefined, headers, body };
-    }
-    await window.api.resolveIntercept(id, decision);
+    await decide(id, { action: 'drop' });
+    return;
   }
-  state.pending.delete(id);
-  closeEditorOnly();
-  renderSessionList();
-  if (state.selectedSession === id) {
-    const d = await window.api.getSession(id);
-    if (d) renderDetail(d);
+  if (action === 'passthrough') {
+    await decide(id, { action: 'forward' });
+    return;
   }
+
+  const headers = parseHeaders($('editorHeaders').value);
+  const body = $('editorBody').value;
+  const decision = { action: 'forward' };
+  if (stage === 'request') decision.request = { headers, body };
+  else {
+    decision.response = { statusCode: Number($('editorStatus').value) || undefined, headers, body };
+  }
+  await decide(id, decision);
 }
+
+/** 只关闭新断点，不停止代理主体；已挂起的包仍保留在队列中可裁决。 */
+async function pauseInterception() {
+  $('bpReq').checked = false;
+  $('bpRes').checked = false;
+  try {
+    state.settings = await window.api.saveSettings({
+      breakOnRequest: false,
+      breakOnResponse: false
+    });
+  } catch (e) {
+    setLog(`暂停拦截失败：${e.message || e}`);
+    return;
+  }
+  setLog('已暂停新的拦截，代理与抓包继续运行；队列中已挂起的包仍可修改、放行或丢弃。');
+}
+
 $('btnEditSend').addEventListener('click', () => resolveEditor('send'));
 $('btnEditPassthrough').addEventListener('click', () => resolveEditor('passthrough'));
 $('btnEditDrop').addEventListener('click', () => resolveEditor('drop'));
+$('btnEditPause').addEventListener('click', pauseInterception);
 $('btnEditClose').addEventListener('click', closeEditorOnly);
 
+$('interceptQueue').addEventListener('change', () => {
+  const id = $('interceptQueue').value;
+  if (id && state.pending.has(id)) openEditor(id);
+});
+$('btnReopenEditor').addEventListener('click', () => {
+  const id = currentPendingId();
+  if (id) openEditor(id);
+});
+$('btnBarForward').addEventListener('click', () => {
+  const id = currentPendingId();
+  if (id) decide(id, { action: 'forward' });
+});
+$('btnBarDrop').addEventListener('click', () => {
+  const id = currentPendingId();
+  if (id) decide(id, { action: 'drop' });
+});
+
 window.api.onIntercept((data) => {
-  // 不自动弹出改包窗口：仅在列表高亮、累计“待拦截”，由用户自行点开。
-  state.pending.set(data.sessionId, { stage: data.stage, snapshot: data.snapshot });
+  // 不自动弹出改包窗口：仅在列表高亮、进入拦截队列，由用户自行点开。
+  state.pending.set(data.sessionId, {
+    stage: data.stage,
+    snapshot: data.snapshot,
+    expiresAt: data.expiresAt || 0
+  });
   renderSessionList();
+  renderInterceptQueue();
   if (state.selectedSession === data.sessionId && state.detailKind === 'http') {
     renderDetail(data.snapshot);
   }
@@ -460,9 +554,10 @@ window.api.onIntercept((data) => {
 
 // 超时自动放行 / 客户端断开 / 已裁决后，主进程通知清除挂起标记。
 window.api.onInterceptDone((data) => {
-  if (!data || !state.pending.has(data.sessionId)) return;
-  state.pending.delete(data.sessionId);
+  if (!data) return;
+  if (state.pending.has(data.sessionId)) state.pending.delete(data.sessionId);
   renderSessionList();
+  renderInterceptQueue();
   if (state.selectedSession === data.sessionId && state.detailKind === 'http') {
     window.api.getSession(data.sessionId).then((d) => {
       if (d && state.selectedSession === data.sessionId && state.detailKind === 'http') renderDetail(d);
@@ -515,14 +610,26 @@ $('sessionRows').addEventListener('contextmenu', async (e) => {
   selectSession(id);
   const d = await window.api.getSession(id);
   if (!d) return;
-  showCtx(e.clientX, e.clientY, [
+
+  const pending = state.pending.get(id);
+  const items = [];
+  if (pending) {
+    items.push(
+      { ico: '✏', label: pending.stage === 'response' ? '修改响应并放行…' : '修改请求并放行…', run: () => openEditor(id) },
+      { ico: '⇥', label: '原样放行', run: () => decide(id, { action: 'forward' }) },
+      { ico: '✕', label: '丢弃', run: () => decide(id, { action: 'drop' }) },
+      { sep: true }
+    );
+  }
+  items.push(
     { ico: '⧉', label: '复制完整 URL', run: () => window.api.copyText(d.url) },
     { ico: '⌨', label: '复制为 cURL', run: () => window.api.copyText(toCurl(d)) },
     { ico: '⇩', label: '复制响应体', run: () => window.api.copyText(d.resBodyText || '') },
     { sep: true },
     { ico: '⇧', label: '复制请求头', run: () => window.api.copyText(headersToText(d.reqHeaders)) },
     { ico: '⇩', label: '复制响应头', run: () => window.api.copyText(headersToText(d.resHeaders)) }
-  ]);
+  );
+  showCtx(e.clientX, e.clientY, items);
 });
 
 // ------------------------------------------------------------ 网卡列表
@@ -584,7 +691,7 @@ async function selectPacket(id) {
     </div>
     <div class="body-toolbar"><span class="hint">十六进制转储</span></div>
     <pre class="body-view">${hexView(p.hex)}</pre>
-    <p class="note" style="margin-top:12px">网卡层捕获的 TLS 载荷为加密字节；解密后的 HTTP(S) 明文请点选上方会话查看。</p>`;
+    <p class="note" style="margin-top:12px">网卡层为 Npcap 被动镜像监听，仅用于查看，不能直接丢弃或改写实时帧；实时阻断/改包将由独立的网络层拦截引擎提供。TLS 载荷为加密字节，HTTP(S) 明文的拦截与修改请点选上方会话操作。</p>`;
 }
 
 $('packetRows').addEventListener('contextmenu', async (e) => {
@@ -771,9 +878,14 @@ $('filter').addEventListener('input', () => {
       breakOnResponse: $('bpRes').checked,
       autoSystemProxy: $('autoProxy').checked
     });
-    if ((id === 'bpReq' || id === 'bpRes') &&
-        ($('bpReq').checked || $('bpRes').checked) && !currentFilter()) {
-      setLog('断点已开启：请在过滤框填写要拦截的域名（留空时不会拦截，以免挂起全部连接）');
+    if (id === 'bpReq' || id === 'bpRes') {
+      if (!$('bpReq').checked && !$('bpRes').checked) {
+        setLog('断点已暂停：代理与抓包继续运行，已挂起的包仍可在拦截队列中修改、放行或丢弃。');
+      } else if (!currentFilter()) {
+        setLog('断点已开启且未填域名：将拦截全部 HTTP(S) 会话；处理不过来可点“暂停新拦截”，已挂起的包仍可裁决。');
+      } else {
+        setLog(`断点已开启：仅拦截与“${currentFilter()}”关联的请求/响应。`);
+      }
     }
   });
 });

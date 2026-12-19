@@ -213,7 +213,14 @@ button { font-family: inherit; }
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 14px; background: rgba(139,92,246,.12); border-bottom: 1px solid rgba(139,92,246,.32);
 }
-.intercept-info { display: flex; align-items: center; gap: 9px; color: #d6c4ff; font-weight: 600; }
+.intercept-info { display: flex; align-items: center; gap: 9px; color: #d6c4ff; font-weight: 600; min-width: 0; }
+.intercept-info #interceptTitle { font-weight: 500; opacity: .92; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.intercept-select {
+  max-width: 320px; background: rgba(15,23,42,.88); color: #e6edf7;
+  border: 1px solid rgba(139,92,246,.42); border-radius: 8px; padding: 5px 8px;
+  font-size: 12px; outline: none; cursor: pointer;
+}
+.intercept-select option { background: #141c2b; color: #e6edf7; }
 
 .kv-table { width: 100%; border-collapse: collapse; }
 .kv-table td { padding: 7px 9px; vertical-align: top; border-bottom: 1px solid rgba(30,42,58,.4); }

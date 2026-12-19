@@ -49,17 +49,17 @@
           <label class="chk" title="启动时自动设置系统代理，停止时还原">
             <input type="checkbox" id="autoProxy" checked> 系统代理
           </label>
-          <label class="chk" title="请求经过时按过滤域名决定是否挂起">
+          <label class="chk" title="开启后，符合过滤范围的请求会被挂起，等待修改/放行/丢弃">
             <input type="checkbox" id="bpReq"> 请求断点
           </label>
-          <label class="chk" title="响应返回前按过滤域名决定是否挂起">
+          <label class="chk" title="开启后，符合过滤范围的响应会被挂起，等待修改/放行/丢弃">
             <input type="checkbox" id="bpRes"> 响应断点
           </label>
 
           <div class="filter-wrap">
             <span class="filter-ico">⌕</span>
             <input id="filter" class="filter" type="text"
-              placeholder="过滤域名 / URL；开启断点时仅拦截该域名及其关联请求">
+              placeholder="拦截域名 / URL（留空 = 拦截全部）；也用于列表显示过滤">
           </div>
           <button id="clear" class="btn ghost">全部清空</button>
         </header>
@@ -148,9 +148,15 @@
             </div>
 
             <div class="intercept-bar" id="interceptBar" hidden>
-              <div class="intercept-info"><span class="dot pause"></span><span id="interceptTitle">请求已挂起</span></div>
+              <div class="intercept-info">
+                <span class="dot pause"></span>
+                <select id="interceptQueue" class="intercept-select" title="待处理的拦截队列"></select>
+                <span id="interceptTitle">请求已挂起</span>
+              </div>
               <div class="intercept-actions">
-                <button id="btnReopenEditor" class="btn primary sm">打开编辑窗口</button>
+                <button id="btnBarForward" class="btn ghost sm" title="原样放行当前选中的挂起包">放行</button>
+                <button id="btnBarDrop" class="btn danger sm" title="丢弃当前选中的挂起包">丢弃</button>
+                <button id="btnReopenEditor" class="btn primary sm">修改</button>
               </div>
             </div>
 
@@ -317,6 +323,7 @@
 
       <div class="editor-foot">
         <button id="btnEditDrop" class="btn danger">丢弃</button>
+        <button id="btnEditPause" class="btn ghost" title="关闭请求/响应断点，代理与抓包继续运行；已经挂起的包仍可修改、放行或丢弃">暂停新拦截</button>
         <div class="spacer"></div>
         <button id="btnEditPassthrough" class="btn ghost">原样放行</button>
         <button id="btnEditSend" class="btn primary">放行修改内容</button>
