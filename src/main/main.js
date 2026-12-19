@@ -11,7 +11,8 @@ const { spawn } = require('child_process');
 const { CertificateManager } = require('../core/ca');
 const { MitmProxy } = require('../core/proxy');
 const { SystemProxy, defaultBypass } = require('../core/proxy-settings');
-const { RawSniffer, detectDriver, setDumpcapPath } = require('../core/pcap');
+const { detectDriver, setDumpcapPath } = require('../core/pcap');
+const { SnifferClient } = require('../core/sniffer-client');
 const { SettingsStore } = require('../core/settings-store');
 
 const dataDir = path.join(app.getPath('appData'), 'PacketSpy');
@@ -158,9 +159,18 @@ app.whenReady().then(() => {
     buildEngine(settings.port);
 
     systemProxy = new SystemProxy(dataDir);
-    sniffer = new RawSniffer();
+    // 网卡采集运行在独立子进程：wpcap/koffi 原生崩溃只结束采集进程，不拖垮主程序与代理。
+    sniffer = new SnifferClient();
     sniffer.on('packet', (p) => queuePacketBatch(p));
     sniffer.on('log', (t) => { bootLog(`[sniffer] ${t}`); win && win.webContents.send('sniffer:log', t); });
+    sniffer.on('crashed', (info) => {
+      bootLog(`sniffer 采集子进程崩溃/退出: ${JSON.stringify(info || {})}`);
+      try {
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('sniffer:log', '网卡采集进程已停止，但 HTTP/HTTPS 代理抓包仍在运行；可重新点击“开始捕获”恢复网卡采集。');
+        }
+      } catch { /* 忽略 */ }
+    });
 
     createWindow();
     app.on('activate', () => {
@@ -210,7 +220,7 @@ async function shutdown() {
   bootLog('shutdown 开始：停止代理/网卡并还原系统代理');
   const tasks = [
     Promise.resolve().then(() => { if (proxy) proxy.stop(); }).catch((e) => bootLog(`停止代理异常: ${e.message}`)),
-    Promise.resolve().then(() => { if (sniffer) sniffer.stop(); }).catch((e) => bootLog(`停止抓包异常: ${e.message}`)),
+    Promise.resolve().then(() => { if (sniffer) return sniffer.dispose ? sniffer.dispose() : sniffer.stop(); }).catch((e) => bootLog(`停止抓包异常: ${e.message}`)),
     Promise.resolve().then(() => { if (systemProxy) return systemProxy.restore(); }).catch((e) => bootLog(`还原代理异常: ${e.message}`))
   ];
   let timer = null;
@@ -407,21 +417,26 @@ ipcMain.handle('engine:pickDumpcap', async () => {
 // ------------------------------------------------------------- 网卡嗅探
 
 ipcMain.handle('sniffer:interfaces', () => sniffer.listInterfaces());
-ipcMain.handle('sniffer:start', (_e, iface) => {
+ipcMain.handle('sniffer:start', async (_e, iface) => {
   try {
     bootLog(`IPC sniffer:start iface=${iface}`);
-    const started = sniffer.start(iface);
-    bootLog(`sniffer.start=${started} running=${sniffer.running} engine=${sniffer.engine}`);
-    return { started, running: sniffer.running };
+    const data = await sniffer.start(iface);
+    bootLog(`sniffer.start=${data && data.started} running=${sniffer.running} engine=${sniffer.engine}`);
+    return {
+      started: !!(data && data.started),
+      running: sniffer.running,
+      engine: sniffer.engine,
+      error: data && data.error
+    };
   } catch (err) {
     bootLog(`sniffer:start 抛出异常: ${err.stack || err.message}`);
     return { started: false, running: false, error: err.message };
   }
 });
-ipcMain.handle('sniffer:stop', () => {
+ipcMain.handle('sniffer:stop', async () => {
   bootLog('IPC sniffer:stop');
   try { if (packetBatchTimer) { clearTimeout(packetBatchTimer); packetBatchTimer = null; } flushPacketBatch(); } catch { /* 忽略 */ }
-  try { sniffer.stop(); } catch (e) { bootLog(`sniffer.stop 异常: ${e.message}`); }
+  try { await sniffer.stop(); } catch (e) { bootLog(`sniffer.stop 异常: ${e.message}`); }
   return { running: false };
 });
 ipcMain.handle('sniffer:list', () => sniffer.listPackets());

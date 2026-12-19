@@ -16,7 +16,7 @@ const { EventEmitter } = require('events');
 const wpcap = require('./wpcap');
 
 const PROTO_NAME = { 1: 'ICMP', 6: 'TCP', 17: 'UDP' };
-const MAX_PACKETS = 5000;
+const MAX_PACKETS = 8000;
 
 /* 渲染层会把网卡下拉值 Number() 化；dumpcap 索引从 1 开始，故用 -1 表示
    自研驱动的“所有网卡”虚拟接口。 */

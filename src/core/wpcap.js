@@ -41,6 +41,7 @@ let lib = null;
 let loadError = '';
 let fns = null;
 let types = null;
+let memmove = null;
 
 function ensure() {
   if (fns) return true;
@@ -74,6 +75,17 @@ function ensure() {
       flags: 'uint32'
     });
 
+    // pcap_pkthdr：本机 Npcap 1.90 / Win64 实测 16 字节（timeval 两个 32 位 long）。
+    // 用显式结构体解码，避免对二级指针反复 koffi.view 触发 N-API 外部缓冲致命错误。
+    const PcapHdr = koffi.struct('ps_pcap_pkthdr', {
+      tv_sec: 'uint32',
+      tv_usec: 'uint32',
+      caplen: 'uint32',
+      len: 'uint32'
+    });
+    const PcapHdrPtr2 = koffi.pointer(PcapHdr, 2); // pcap_pkthdr**
+    const U8Ptr2 = koffi.pointer('uint8', 2);      // const u_char**
+
     fns = {
       version: lib.func('const char *pcap_lib_version(void)'),
       findAll: lib.func('pcap_findalldevs', 'int', [koffi.out(koffi.pointer(PcapIfPtr)), 'char *']),
@@ -82,13 +94,22 @@ function ensure() {
       setNonBlock: lib.func('pcap_setnonblock', 'int', [PcapTPtr, 'int', 'char *']),
       nextEx: lib.func('pcap_next_ex', 'int', [
         PcapTPtr,
-        koffi.out(koffi.pointer(koffi.pointer('uint8'))),
-        koffi.out(koffi.pointer(koffi.pointer('uint8')))
+        koffi.out(PcapHdrPtr2),
+        koffi.out(U8Ptr2)
       ]),
       close: lib.func('pcap_close', 'void', [PcapTPtr]),
       getErr: lib.func('pcap_geterr', 'const char *', [PcapTPtr])
     };
-    types = { Dev };
+    types = { Dev, PcapHdr };
+
+    // 用系统内存拷贝把帧数据复制进自有 Buffer，避免 koffi.view 直接包装
+    // pcap 内部缓冲在新版 V8/Electron 下触发 detached ArrayBuffer 致命错误。
+    try {
+      const k32 = koffi.load('kernel32.dll');
+      memmove = k32.func('void RtlMoveMemory(void *Destination, const void *Source, size_t Length)');
+    } catch {
+      memmove = null;
+    }
     return true;
   } catch (e) {
     loadError = e.message;
@@ -168,8 +189,6 @@ class WpcapCapture {
     this.handle = null;
     this.timer = null;
     this.running = false;
-    this.headerOut = [null];
-    this.dataOut = [null];
   }
 
   start() {
@@ -204,27 +223,45 @@ class WpcapCapture {
   _pump() {
     if (!this.handle || !this.running) return;
     let budget = PUMP_BUDGET;
+    const Hdr = types.PcapHdr;
     try {
       while (budget-- > 0) {
-        this.headerOut[0] = null;
-        this.dataOut[0] = null;
-        const rc = fns.nextEx(this.handle, this.headerOut, this.dataOut);
+        // 每次调用使用全新的输出容器，绝不跨调用复用 koffi out 缓冲，
+        // 避免外部 ArrayBuffer 被分离（napi_is_detached_arraybuffer）导致进程 abort。
+        const headerOut = [null];
+        const dataOut = [null];
+        const rc = fns.nextEx(this.handle, headerOut, dataOut);
         if (rc === 1) {
-          const hp = this.headerOut[0];
-          const dp = this.dataOut[0];
+          const hp = headerOut[0];
+          const dp = dataOut[0];
           if (!hp || !dp) break;
 
-          // pcap_pkthdr：sec,usec,caplen,len（均 u32）
-          const hdr = Buffer.from(koffi.view(hp, 16));
-          const sec = hdr.readUInt32LE(0);
-          const usec = hdr.readUInt32LE(4);
-          const caplen = hdr.readUInt32LE(8);
-          const origLen = hdr.readUInt32LE(12);
-          if (caplen <= 0 || caplen > 65535) continue;
+          // 结构体值解码，避免对帧头指针反复建立外部视图
+          let h;
+          try {
+            h = koffi.decode(hp, Hdr);
+          } catch { continue; }
+          const sec = h.tv_sec >>> 0;
+          const usec = h.tv_usec >>> 0;
+          const caplen = h.caplen >>> 0;
+          const origLen = h.len >>> 0;
+          // open 时 snaplen=65535，这里只拦截明显非法长度，防止越界读取
+          if (!caplen || caplen > 65535) continue;
 
-          // 必须拷贝：data 指向 pcap 内部缓冲，下一帧即失效。
-          const frame = Buffer.from(koffi.view(dp, caplen));
-          if (this.onFrame) this.onFrame(frame, sec, usec, origLen || caplen);
+          // 必须立即拷贝：data 指向 pcap 内部缓冲，下一次读取即失效。
+          // 优先 RtlMoveMemory 到自有 Buffer；koffi.view 仅作兜底。
+          let frame;
+          try {
+            frame = Buffer.allocUnsafe(caplen);
+            if (memmove) {
+              memmove(frame, dp, caplen);
+            } else {
+              frame = Buffer.from(koffi.view(dp, caplen));
+            }
+          } catch { continue; }
+          try {
+            if (this.onFrame) this.onFrame(frame, sec, usec, origLen || caplen);
+          } catch { /* 单帧解析异常不影响采集循环 */ }
         } else if (rc === 0) {
           break; // 当前无更多报文
         } else if (rc === -1) {
