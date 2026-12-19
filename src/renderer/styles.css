@@ -186,8 +186,26 @@ button { font-family: inherit; }
 .grid tbody tr { cursor: pointer; }
 .grid tbody tr:hover { background: var(--panel-2); }
 .grid tbody tr.selected { background: rgba(79,140,255,.15); }
-.grid tbody tr.pending { background: rgba(139,92,246,.13); }
+.grid tbody tr.pending { background: rgba(139,92,246,.20); box-shadow: inset 3px 0 0 #a78bfa; }
+.grid tbody tr.pending.selected { background: rgba(139,92,246,.32); }
 .empty-row td { text-align: center; color: var(--faint); padding: 54px 0 !important; }
+
+/* 会话行拦截状态徽章 */
+.grid td.status { white-space: normal; }
+.row-badge {
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 3px;
+  padding: 1px 6px; border-radius: 6px; font-size: 10px; font-weight: 700;
+  line-height: 1.6; white-space: nowrap; font-family: var(--ui);
+}
+.row-badge .badge-dot { width: 6px; height: 6px; border-radius: 50%; background: #c4b5fd; animation: badge-pulse 1.1s ease-in-out infinite; }
+@keyframes badge-pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+.row-badge.hold { color: #ece2ff; background: rgba(139,92,246,.34); border: 1px solid rgba(167,139,250,.55); }
+.row-badge.mod { color: #9fe8c4; background: rgba(47,191,113,.15); }
+.row-badge.fwd { color: #a9c8ff; background: rgba(79,140,255,.15); }
+.row-badge.drop { color: #ffb3ae; background: rgba(240,86,79,.17); }
+.row-badge.timeout { color: #eccf94; background: rgba(224,168,61,.16); }
+.row-badge.close { color: var(--faint); background: rgba(148,163,184,.13); }
+#btnBreakToggle { margin-left: 2px; white-space: nowrap; }
 
 .method { font-family: var(--mono); font-weight: 800; font-size: 11px; padding: 2px 8px; border-radius: 6px; }
 .m-get { color: #46d18c; background: rgba(47,191,113,.12); }
@@ -409,7 +427,8 @@ input[type="range"] { accent-color: var(--accent); width: 132px; height: 4px; }
 :root[data-theme="light"] .statusbar { background: #eef3f9; }
 :root[data-theme="light"] .grid tbody tr:hover { background: #eef5ff; }
 :root[data-theme="light"] .grid tbody tr.selected { background: #dcebff; }
-:root[data-theme="light"] .grid tbody tr.pending { background: #ece4ff; }
+:root[data-theme="light"] .grid tbody tr.pending { background: #e7dcff; box-shadow: inset 3px 0 0 #8b5cf6; }
+:root[data-theme="light"] .grid tbody tr.pending.selected { background: #dccbff; }
 :root[data-theme="light"] pre.body-view,
 :root[data-theme="light"] .code-area,
 :root[data-theme="light"] .bypass-box,

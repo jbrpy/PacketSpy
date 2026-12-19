@@ -29,6 +29,10 @@ const state = {
   packets: new Map(),
   packetBuffer: [],
   pending: new Map(),
+  // 已结束拦截的裁决痕迹：sessionId -> {kind: modify|forward|drop|timeout|close}
+  verdicts: new Map(),
+  // 暂停断点前的请求/响应开关，用于“恢复拦截”还原。
+  preBreak: null,
   editingId: null,
   editingStage: null,
   filterTimer: null,
@@ -223,6 +227,27 @@ function scheduleListRender() {
   state.listTimer = setTimeout(() => { state.listTimer = null; renderSessionList(); }, 120);
 }
 
+// 会话行的拦截状态徽章：进行中的挂起最醒目；结束后保留裁决痕迹。
+function interceptBadge(s) {
+  const p = state.pending.get(s.id);
+  if (p) {
+    const text = p.stage === 'response' ? '响应挂起' : '请求挂起';
+    return `<span class="row-badge hold" title="该会话正被断点挂起，可在右侧拦截条或右键修改/放行/丢弃"><i class="badge-dot"></i>${text}</span>`;
+  }
+  let kind = state.verdicts.get(s.id)?.kind;
+  if (!kind && s.state === 'dropped') kind = 'drop';
+  if (!kind && s.state === 'canceled') kind = 'close';
+  const map = {
+    modify: ['已修改放行', 'mod'],
+    forward: ['已放行', 'fwd'],
+    drop: ['已丢弃', 'drop'],
+    timeout: ['超时放行', 'timeout'],
+    close: ['客户端断开', 'close']
+  };
+  const m = map[kind];
+  return m ? `<span class="row-badge ${m[1]}">${m[0]}</span>` : '';
+}
+
 function renderSessionList() {
   const tbody = $('sessionRows');
   const panel = $('httpPanel');
@@ -242,12 +267,13 @@ function renderSessionList() {
     tbody.innerHTML = shown.map((s) => {
       const pending = state.pending.has(s.id) ? ' pending' : '';
       const selected = state.selectedSession === s.id ? ' selected' : '';
+      const badge = interceptBadge(s);
       return `<tr data-id="${escapeHtml(s.id)}" class="${pending}${selected}">
         <td class="size-cell">${s.seq ?? ''}</td>
         <td><span class="method ${methodClass(s.method)}">${escapeHtml(s.method || '')}</span></td>
         <td title="${escapeHtml(s.host)}">${escapeHtml(s.host || '')}</td>
         <td class="path-cell" title="${escapeHtml(s.path || s.url)}">${escapeHtml((s.path || s.url || '').slice(0, 120))}</td>
-        <td class="status ${statusClass(s.statusCode)}">${s.statusCode ? escapeHtml(s.statusCode) : '…'}</td>
+        <td class="status ${statusClass(s.statusCode)}">${s.statusCode ? escapeHtml(s.statusCode) : '…'}${badge}</td>
         <td>${escapeHtml(shortMime(s.resType))}</td>
         <td class="size-cell">${fmtSize(s.sizeReq)}</td>
         <td class="size-cell">${fmtSize(s.sizeRes)}</td>
@@ -465,6 +491,10 @@ async function decide(id, decision) {
     setLog(`裁决失败：${e.message || e}`);
     return;
   }
+  let kind = 'forward';
+  if (decision && decision.action === 'drop') kind = 'drop';
+  else if (decision && (decision.request || decision.response)) kind = 'modify';
+  state.verdicts.set(id, { kind, at: Date.now() });
   state.pending.delete(id);
   if (state.editingId === id) closeEditorOnly();
   renderSessionList();
@@ -499,21 +529,67 @@ async function resolveEditor(action) {
   await decide(id, decision);
 }
 
-/** 只关闭新断点，不停止代理主体；已挂起的包仍保留在队列中可裁决。 */
-async function pauseInterception() {
-  $('bpReq').checked = false;
-  $('bpRes').checked = false;
+/** 断点是否处于开启状态（请求/响应任一）。 */
+function breakArmed() {
+  return !!( $('bpReq').checked || $('bpRes').checked );
+}
+
+/** 同步主界面“暂停/恢复拦截”按钮的文案与样式。 */
+function updateBreakToggle() {
+  const btn = $('btnBreakToggle');
+  if (!btn) return;
+  const armed = breakArmed();
+  btn.textContent = armed ? '⏸ 暂停拦截' : '▶ 恢复拦截';
+  btn.classList.toggle('warn', armed);
+  btn.classList.toggle('primary', !armed);
+  btn.title = armed
+    ? '只暂停新的拦截：代理与抓包继续运行，已挂起的包仍可修改、放行或丢弃'
+    : '重新开启断点（恢复暂停前的请求/响应选项）';
+}
+
+/** 统一持久化请求/响应断点开关并刷新 UI。 */
+async function applyBreak(req, res, logMsg) {
+  $('bpReq').checked = !!req;
+  $('bpRes').checked = !!res;
   try {
     state.settings = await window.api.saveSettings({
-      breakOnRequest: false,
-      breakOnResponse: false
+      breakOnRequest: !!req,
+      breakOnResponse: !!res
     });
   } catch (e) {
-    setLog(`暂停拦截失败：${e.message || e}`);
-    return;
+    setLog(`断点设置保存失败：${e.message || e}`);
   }
-  setLog('已暂停新的拦截，代理与抓包继续运行；队列中已挂起的包仍可修改、放行或丢弃。');
+  updateBreakToggle();
+  if (logMsg) setLog(logMsg);
 }
+
+/** 只关闭新断点，不停止代理主体；已挂起的包仍保留在队列中可裁决。 */
+async function pauseNewBreaks() {
+  if (breakArmed()) {
+    state.preBreak = { req: $('bpReq').checked, res: $('bpRes').checked };
+  }
+  await applyBreak(false, false,
+    '已暂停新的拦截：代理与抓包继续运行，队列中已挂起的包仍可修改、放行或丢弃。');
+}
+
+/** 恢复断点：优先还原暂停前的请求/响应选择，没有记录时默认开请求断点。 */
+async function resumeBreaks() {
+  let req = true, res = false;
+  const pre = state.preBreak;
+  if (pre && (pre.req || pre.res)) { req = !!pre.req; res = !!pre.res; }
+  await applyBreak(req, res,
+    currentFilter()
+      ? `已恢复拦截：仅拦截与“${currentFilter()}”关联的${req && res ? '请求/响应' : req ? '请求' : '响应'}。`
+      : `已恢复拦截：${req && res ? '请求与响应' : req ? '请求' : '响应'}断点开启，过滤为空时拦截全部。`);
+}
+
+async function toggleBreakFromToolbar() {
+  if (breakArmed()) await pauseNewBreaks();
+  else await resumeBreaks();
+}
+
+// 兼容弹窗内按钮命名。
+const pauseInterception = pauseNewBreaks;
 
 $('btnEditSend').addEventListener('click', () => resolveEditor('send'));
 $('btnEditPassthrough').addEventListener('click', () => resolveEditor('passthrough'));
@@ -537,9 +613,11 @@ $('btnBarDrop').addEventListener('click', () => {
   const id = currentPendingId();
   if (id) decide(id, { action: 'drop' });
 });
+$('btnBreakToggle').addEventListener('click', toggleBreakFromToolbar);
 
 window.api.onIntercept((data) => {
   // 不自动弹出改包窗口：仅在列表高亮、进入拦截队列，由用户自行点开。
+  state.verdicts.delete(data.sessionId);
   state.pending.set(data.sessionId, {
     stage: data.stage,
     snapshot: data.snapshot,
@@ -555,6 +633,12 @@ window.api.onIntercept((data) => {
 // 超时自动放行 / 客户端断开 / 已裁决后，主进程通知清除挂起标记。
 window.api.onInterceptDone((data) => {
   if (!data) return;
+  // user 裁决由 decide() 记录“修改/放行/丢弃”；这里只补超时与客户端断开。
+  if (data.reason === 'timeout') {
+    if (!state.verdicts.has(data.sessionId)) state.verdicts.set(data.sessionId, { kind: 'timeout', at: Date.now() });
+  } else if (data.reason === 'client-close') {
+    if (!state.verdicts.has(data.sessionId)) state.verdicts.set(data.sessionId, { kind: 'close', at: Date.now() });
+  }
   if (state.pending.has(data.sessionId)) state.pending.delete(data.sessionId);
   renderSessionList();
   renderInterceptQueue();
@@ -726,6 +810,7 @@ window.api.onSnifferLog((t) => setLog(t));
 // ------------------------------------------------------------ 清空
 async function clearHttp() {
   state.sessions.clear();
+  state.verdicts.clear();
   state.selectedSession = null;
   await window.api.clearSessions();
   showHttpTabs();
@@ -879,6 +964,7 @@ $('filter').addEventListener('input', () => {
       autoSystemProxy: $('autoProxy').checked
     });
     if (id === 'bpReq' || id === 'bpRes') {
+      updateBreakToggle();
       if (!$('bpReq').checked && !$('bpRes').checked) {
         setLog('断点已暂停：代理与抓包继续运行，已挂起的包仍可在拦截队列中修改、放行或丢弃。');
       } else if (!currentFilter()) {
@@ -1027,6 +1113,7 @@ window.api.onLog((t) => setLog(t));
     $('bpReq').checked = !!s.breakOnRequest;
     $('bpRes').checked = !!s.breakOnResponse;
     $('filter').value = s.breakFilter || '';
+    updateBreakToggle();
 
     renderCert(info.cert);
     renderSessionList();
