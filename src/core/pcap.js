@@ -23,6 +23,9 @@ const MAX_PACKETS = 5000;
 const PSCAP_INDEX = -1;
 const PSCAP_SERVICE = 'PacketSpyCap';
 
+// wpcap“全部网卡”虚拟设备名：同时打开并采集所有可打开的 Npcap 适配器。
+const ALL_WPCAP_DEVICES = '__ALL_WPCAP_DEVICES__';
+
 // 0.3 起产品采集通道统一为 Npcap/dumpcap；自研 PacketSpyCap 不在界面与自动流程中启用。
 const ENABLE_PSCAP = false;
 
@@ -187,6 +190,7 @@ class RawSniffer extends EventEmitter {
     this.iface = null;
     this.engine = null;
     this.wpcapCapture = null;
+    this.wpcapCaptures = [];
   }
 
   /** 列出网卡：自研全局捕获项（若读取器存在）+ dumpcap 网卡列表。 */
@@ -210,11 +214,16 @@ class RawSniffer extends EventEmitter {
       if (wpcap.isAvailable()) {
         const devs = wpcap.listDevices();
         if (devs.length) {
-          resolve(devs.map((d) => ({
+          const all = {
+            name: ALL_WPCAP_DEVICES,
+            description: `全部网卡（同时采集 ${devs.length} 个适配器）`,
+            engine: 'wpcap-all'
+          };
+          resolve([all].concat(devs.map((d) => ({
             name: d.name,
             description: d.description || d.name,
             engine: 'wpcap'
-          })));
+          }))));
           return;
         }
       }
@@ -251,6 +260,11 @@ class RawSniffer extends EventEmitter {
     // 显式选择自研引擎（仅在启用开关打开时）。
     if (ENABLE_PSCAP && Number(iface) === PSCAP_INDEX) {
       return this._startPsReader();
+    }
+
+    // wpcap 全部网卡：为每个可打开设备建立独立捕获句柄。
+    if (wpcap.isAvailable() && iface === ALL_WPCAP_DEVICES) {
+      return this._startWpcapAll();
     }
 
     // wpcap 直连：设备名为 \Device\NPF_{GUID} 或 NPF_Loopback。
@@ -349,7 +363,56 @@ class RawSniffer extends EventEmitter {
     return ok;
   }
 
+  /** “全部网卡”：并发打开所有 Npcap 设备，帧统一进入同一解析器。 */
+  _startWpcapAll() {
+    this.engine = 'wpcap-all';
+    this.wpcapCaptures = [];
+    const devs = wpcap.listDevices();
+    if (!devs.length) {
+      this.emit('log', '未枚举到任何网卡设备。');
+      this.running = false;
+      return false;
+    }
+
+    let okCount = 0;
+    for (const d of devs) {
+      try {
+        const label = d.description || d.name;
+        const cap = new wpcap.WpcapCapture(d.name, {
+          onFrame: (frame, sec, usec, origLen) => {
+            this._parseRecord(frame, sec, usec, origLen);
+          },
+          onError: (msg) => {
+            this.emit('log', `wpcap[${label}]: ${msg}`);
+          }
+        });
+        if (cap.start()) {
+          this.wpcapCaptures.push(cap);
+          okCount++;
+        } else {
+          try { cap.stop(); } catch { /* 忽略 */ }
+        }
+      } catch (e) {
+        this.emit('log', `网卡 ${d.description || d.name} 打开失败：${e.message}`);
+      }
+    }
+
+    this.running = okCount > 0;
+    if (okCount > 0) {
+      this.emit('log', `全部网卡采集已启动：${okCount}/${devs.length} 个适配器（不同适配器可能出现重复帧）`);
+    } else {
+      this.emit('log', '所有网卡均打开失败：请以管理员身份运行，并确认 Npcap 已安装且勾选了 WinPcap 兼容模式。');
+    }
+    return this.running;
+  }
+
   stop() {
+    if (this.wpcapCaptures && this.wpcapCaptures.length) {
+      for (const cap of this.wpcapCaptures) {
+        try { cap.stop(); } catch { /* 忽略 */ }
+      }
+      this.wpcapCaptures = [];
+    }
     if (this.wpcapCapture) {
       try { this.wpcapCapture.stop(); } catch { /* 忽略 */ }
       this.wpcapCapture = null;

@@ -34,6 +34,32 @@ function removeHeader(headers, name) {
   return headers.filter((h) => h.k.toLowerCase() !== name.toLowerCase());
 }
 
+/** 内部报文头 {k,v} -> 对外 IPC/界面统一的 {name,value}（兼容已是 name/value 的输入）。 */
+function headersToApi(headers) {
+  return (headers || []).map((h) => {
+    if (!h) return null;
+    if (h.k !== undefined) return { name: h.k, value: h.v == null ? '' : String(h.v) };
+    return { name: h.name || '', value: h.value == null ? '' : String(h.value) };
+  }).filter((h) => h && h.name);
+}
+
+/** 界面裁决回来的 {name,value} -> 转发层使用的 {k,v}（兼容旧格式）。 */
+function headersFromApi(headers) {
+  return (headers || []).map((h) => {
+    if (!h) return null;
+    if (h.k !== undefined) return { k: h.k, v: h.v == null ? '' : String(h.v) };
+    return { k: h.name || '', v: h.value == null ? '' : String(h.value) };
+  }).filter((h) => h && h.k);
+}
+
+/** 是否为 WebSocket / HTTP Upgrade 握手（这类长连接不做请求体缓冲与断点改包）。 */
+function isUpgradeRequest(headers) {
+  const upgrade = (getHeader(headers, 'upgrade') || '').trim().toLowerCase();
+  if (upgrade && upgrade !== 'keep-alive') return true;
+  const connection = (getHeader(headers, 'connection') || '').toLowerCase();
+  return /(?:^|,)\s*upgrade\s*(?:,|$)/.test(connection);
+}
+
 function nextData(sock) {
   return new Promise((resolve, reject) => {
     const onChunk = (chunk) => {
@@ -377,6 +403,12 @@ class MitmProxy extends EventEmitter {
     }
     if (!host) return sock.destroy();
 
+    // WebSocket / Upgrade 长连接：原样双向隧道透传，不缓冲请求体、不进断点改包。
+    // 否则握手被挂起或按“单请求后关闭”处理，浏览器会反复重连并反复弹出拦截窗。
+    if (isUpgradeRequest(head.headers)) {
+      return this._tunnelUpgrade(sock, { method, path, head, host, port, tls: meta.scheme === 'https' });
+    }
+
     // 读取请求体
     const reqBodyRaw = await readBody(sock, head.headers, head.rest, { method });
     const reqEncoding = getHeader(head.headers, 'content-encoding');
@@ -494,6 +526,46 @@ class MitmProxy extends EventEmitter {
     // MVP：处理完单请求后关闭连接（keep-alive 复用见后续版本）
     upstream.destroy();
     sock.destroy();
+  }
+
+  /**
+   * WebSocket / Upgrade 隧道：把解密后的客户端字节原样转发到上游，
+   * 上游 101 响应及后续双向帧直接 pipe，不解析消息体、不触发断点。
+   */
+  async _tunnelUpgrade(client, { method, path, head, host, port, tls }) {
+    let upstream;
+    try {
+      upstream = await this._connectUpstream(host, port, tls, host);
+    } catch (err) {
+      this.emit('log', `升级隧道上游连接失败 ${host}: ${err.message}`);
+      this._safeWrite(client, this._buildResponse(502, 'Bad Gateway', [], Buffer.from(err.message)));
+      return client.destroy();
+    }
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      try { client.destroy(); } catch { /* 忽略 */ }
+      try { upstream.destroy(); } catch { /* 忽略 */ }
+    };
+    client.on('error', cleanup);
+    upstream.on('error', cleanup);
+    client.on('close', cleanup);
+    upstream.on('close', cleanup);
+
+    try {
+      // 原样重建握手请求（保留 Connection/Upgrade/Sec-WebSocket-* 等头）；
+      // head.rest 是头部之后可能已预读到的首帧，需一并转发，之后交给 pipe。
+      const requestLine = `${method} ${path} HTTP/1.1`;
+      upstream.write(this._buildRequest(requestLine, head.headers, head.rest || Buffer.alloc(0)));
+      upstream.pipe(client);
+      client.pipe(upstream);
+      this.emit('log', `升级隧道已建立：${host}${path}`);
+    } catch (err) {
+      this.emit('log', `升级隧道转发异常 ${host}: ${err.message}`);
+      cleanup();
+    }
   }
 
   _connectUpstream(host, port, secure, servername) {
@@ -639,8 +711,8 @@ class MitmProxy extends EventEmitter {
   buildDetail(session) {
     return {
       ...this.buildSummary(session),
-      reqHeaders: session.reqHeaders,
-      resHeaders: session.resHeaders,
+      reqHeaders: headersToApi(session.reqHeaders),
+      resHeaders: headersToApi(session.resHeaders),
       reqBodyText: session.reqBodyText,
       resBodyText: session.resBodyText,
       reqBodyHex: session.reqBody.length ? session.reqBody.toString('hex') : '',
@@ -674,6 +746,14 @@ class MitmProxy extends EventEmitter {
     const pending = this._pending.get(sessionId);
     if (!pending) return;
     this._pending.delete(sessionId);
+
+    // 界面使用 {name,value}，转发层使用 {k,v}，裁决进入转发流程前统一转换。
+    if (decision && decision.request && Array.isArray(decision.request.headers)) {
+      decision.request.headers = headersFromApi(decision.request.headers);
+    }
+    if (decision && decision.response && Array.isArray(decision.response.headers)) {
+      decision.response.headers = headersFromApi(decision.response.headers);
+    }
     pending.resolve(decision);
   }
 }
