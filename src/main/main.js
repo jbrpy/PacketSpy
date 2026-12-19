@@ -1,19 +1,18 @@
 /**
- * main.js —— Electron 主进程
+ * main.js —— Electron 主进程（0.3）
  *
- * 负责：窗口创建、证书管理器与代理引擎的生命周期、IPC 接口、引擎事件转发、
- * 用户设置持久化，以及抓包引擎（MITM 代理 / Npcap 引导 / PacketSpyCap）编排。
+ * 统一抓包工作区：MITM 代理（HTTP/HTTPS 解密）+ Npcap/dumpcap 网卡采集。
+ * 证书采用系统导入向导；设置持久化；域名关联断点。
  */
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 const { CertificateManager } = require('../core/ca');
 const { MitmProxy } = require('../core/proxy');
 const { SystemProxy, defaultBypass } = require('../core/proxy-settings');
-const { RawSniffer, detectDriver } = require('../core/pcap');
+const { RawSniffer, detectDriver, setDumpcapPath } = require('../core/pcap');
 const { SettingsStore } = require('../core/settings-store');
-const { sys32, powershell } = require('../core/win-bin');
 
 const dataDir = path.join(app.getPath('appData'), 'PacketSpy');
 const bootLogPath = path.join(dataDir, 'boot.log');
@@ -22,7 +21,7 @@ function bootLog(msg) {
   try {
     fs.mkdirSync(path.dirname(bootLogPath), { recursive: true });
     fs.appendFileSync(bootLogPath, `${new Date().toISOString()} ${msg}\n`);
-  } catch { /* 忽略日志写入失败 */ }
+  } catch { /* 忽略 */ }
 }
 bootLog('main.js 已加载');
 
@@ -32,7 +31,8 @@ const DEFAULT_SETTINGS = {
   captureAll: false,
   breakOnRequest: false,
   breakOnResponse: false,
-  wizardChoice: '' // '' | 'proxy' | 'driver'
+  breakFilter: '',
+  dumpcapPath: ''
 };
 
 let win = null;
@@ -43,10 +43,19 @@ let sniffer = null;
 let store = null;
 let settings = { ...DEFAULT_SETTINGS };
 
+function syncProxySettings() {
+  if (!proxy) return;
+  proxy.setBreakpoints({
+    request: settings.breakOnRequest,
+    response: settings.breakOnResponse
+  });
+  proxy.setBreakFilter(settings.breakFilter);
+}
+
 function buildEngine(port) {
   if (proxy) proxy.stop();
   proxy = new MitmProxy({ port, certManager: certs });
-  proxy.setBreakpoints({ request: settings.breakOnRequest, response: settings.breakOnResponse });
+  syncProxySettings();
   proxy.on('session-updated', (s) => win && win.webContents.send('session-updated', s));
   proxy.on('intercept', (d) => win && win.webContents.send('intercept', d));
   proxy.on('log', (t) => win && win.webContents.send('log', t));
@@ -54,12 +63,12 @@ function buildEngine(port) {
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 1100,
-    minHeight: 660,
+    width: 1380,
+    height: 880,
+    minWidth: 1120,
+    minHeight: 680,
     title: '截流 PacketSpy',
-    backgroundColor: '#0d1117',
+    backgroundColor: '#0b0f16',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -77,10 +86,11 @@ function createWindow() {
 
 app.whenReady().then(() => {
   try {
-    bootLog('app ready，初始化数据目录');
+    bootLog('app ready');
     fs.mkdirSync(dataDir, { recursive: true });
     store = new SettingsStore(path.join(dataDir, 'settings.json'), DEFAULT_SETTINGS);
     settings = { ...DEFAULT_SETTINGS, ...store.getAll() };
+    if (settings.dumpcapPath) setDumpcapPath(settings.dumpcapPath);
 
     certs = new CertificateManager(dataDir);
     certs.ensureRootCa();
@@ -92,8 +102,6 @@ app.whenReady().then(() => {
     sniffer.on('log', (t) => win && win.webContents.send('sniffer:log', t));
 
     createWindow();
-    bootLog('窗口已创建');
-
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -112,113 +120,52 @@ app.on('window-all-closed', async () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-// ------------------------------------------------------------- 路径 / 系统信息
+// ------------------------------------------------------------- 初始化 / 设置
 
-function driverBaseDir() {
-  const candidates = [
-    path.join(process.resourcesPath || '', 'driver'),
-    path.join(__dirname, '..', '..', 'driver')
-  ];
-  return candidates.find((d) => fs.existsSync(d)) || candidates[1];
+function certStatus() {
+  return { trusted: certs.isRootTrusted(), details: certs.getRootCaDetails() };
 }
 
-const DRIVER_SCRIPTS = {
-  testsigning: ['enable-testsigning.ps1'],
-  install: ['cap', 'update-cap.ps1'],
-  uninstall: ['cap', 'uninstall-cap.ps1'],
-  testcert: ['install-test-cert.ps1']
-};
-
-function queryTestSigning() {
-  return new Promise((resolve) => {
-    execFile(sys32('bcdedit.exe'), ['/enum', '{current}'], { windowsHide: true }, (err, stdout) => {
-      if (err) return resolve({ testsigning: null });
-      const m = /testsigning\s+(Yes|No|是|否)/i.exec(stdout || '');
-      if (!m) return resolve({ testsigning: false });
-      return resolve({ testsigning: /yes|是/i.test(m[1]) });
-    });
-  });
-}
-
-function querySecureBoot() {
-  return new Promise((resolve) => {
-    const ps = "try { if (Confirm-SecureBootUEFI) { 'True' } else { 'False' } } catch { 'Unknown' }";
-    execFile(powershell(), ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { windowsHide: true, timeout: 8000 }, (_err, stdout) => {
-        const v = (stdout || '').trim();
-        resolve({ secureBoot: v === 'True' ? true : v === 'False' ? false : null });
-      });
-  });
-}
-
-async function engineStatus() {
-  const driver = detectDriver();
-  const [ts, sb] = await Promise.all([queryTestSigning(), querySecureBoot()]);
-  return {
-    ...driver,
-    system: {
-      testsigning: ts.testsigning,
-      secureBoot: sb.secureBoot,
-      driverDir: driverBaseDir()
-    }
-  };
-}
-
-/** 以管理员身份在独立可见窗口运行固定白名单脚本（弹 UAC，不自动重启）。 */
-function runElevatedScript(absPath) {
-  const psExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32',
-    'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const inner =
-    `Start-Process -FilePath '${psExe}' -Verb RunAs ` +
-    `-ArgumentList '-NoExit','-ExecutionPolicy','Bypass','-File','"${absPath}"'`;
-  const encoded = Buffer.from(inner, 'utf16le').toString('base64');
-  const child = spawn(powershell(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true
-  });
-  child.unref();
-}
-
-// ------------------------------------------------------------- IPC：应用 / 设置
-
-ipcMain.handle('app:init', async () => {
-  return {
-    version: app.getVersion(),
-    cert: certStatus(),
-    proxy: { running: proxy && proxy.running, port: settings.port },
-    settings: { ...settings },
-    engine: await engineStatus()
-  };
-});
+ipcMain.handle('app:init', async () => ({
+  version: app.getVersion(),
+  cert: certStatus(),
+  proxy: { running: !!(proxy && proxy.running), port: settings.port },
+  settings: { ...settings },
+  engine: detectDriver()
+}));
 
 ipcMain.handle('settings:get', () => ({ ...settings }));
 
 ipcMain.handle('settings:save', (_e, patch) => {
-  const next = patch || {};
-  Object.assign(settings, next);
-  if (store) store.set(next);
-  if (proxy && (next.breakOnRequest !== undefined || next.breakOnResponse !== undefined)) {
-    proxy.setBreakpoints({
-      request: settings.breakOnRequest,
-      response: settings.breakOnResponse
-    });
+  Object.assign(settings, patch || {});
+  if (store) store.set(patch || {});
+  syncProxySettings();
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'dumpcapPath')) {
+    setDumpcapPath(settings.dumpcapPath);
   }
   return { ...settings };
 });
 
-function certStatus() {
-  const details = certs.getRootCaDetails();
-  return { trusted: certs.isRootTrusted(), details };
-}
-
-// ------------------------------------------------------------- IPC：证书
+// ------------------------------------------------------------- 证书
 
 ipcMain.handle('cert:status', () => certStatus());
 
-ipcMain.handle('cert:install', () => certs.installRootCa());
-
-ipcMain.handle('cert:uninstall', () => certs.uninstallRootCa());
+// 打开 Windows 证书导入向导（DER .cer），由用户手动完成“当前用户→受信任根”。
+ipcMain.handle('cert:install', async () => {
+  try {
+    const cer = certs.getInstallerCerPath();
+    const err = await shell.openPath(cer);
+    if (err) return { ok: false, message: err, path: cer };
+    return {
+      ok: true,
+      code: 'wizard',
+      path: cer,
+      message: '已打开系统证书向导，请选择“安装证书 → 当前用户 → 受信任的根证书颁发机构”，完成后点“我已完成，重新检测”。'
+    };
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+});
 
 ipcMain.handle('cert:openInstaller', () => {
   try {
@@ -232,7 +179,7 @@ ipcMain.handle('cert:openInstaller', () => {
 
 ipcMain.handle('cert:openFolder', () => shell.openPath(dataDir));
 
-// ------------------------------------------------------------- IPC：代理
+// ------------------------------------------------------------- 代理
 
 ipcMain.handle('proxy:start', async (_e, port) => {
   const p = Number(port) || settings.port;
@@ -241,7 +188,11 @@ ipcMain.handle('proxy:start', async (_e, port) => {
     if (store) store.set({ port: p });
     buildEngine(p);
   }
-  proxy.start();
+  try {
+    await proxy.start();
+  } catch (err) {
+    return { running: false, port: settings.port, error: err.message };
+  }
   if (settings.autoSystemProxy) {
     await systemProxy
       .enable('127.0.0.1', settings.port, { captureAll: !!settings.captureAll })
@@ -251,8 +202,8 @@ ipcMain.handle('proxy:start', async (_e, port) => {
 });
 
 ipcMain.handle('proxy:stop', async () => {
-  proxy.stop();
-  await systemProxy.restore().catch(() => { /* 忽略还原失败 */ });
+  if (proxy) proxy.stop();
+  await systemProxy.restore().catch(() => { /* 忽略 */ });
   return { running: false, port: settings.port, systemProxy: await systemProxy.status() };
 });
 
@@ -262,58 +213,30 @@ ipcMain.handle('proxy:restore', async () => {
 });
 
 ipcMain.handle('proxy:systemStatus', () => systemProxy.status());
-
 ipcMain.handle('proxy:defaultBypass', () => defaultBypass());
 
-ipcMain.handle('proxy:setAutoProxy', (_e, auto) => {
-  settings.autoSystemProxy = !!auto;
-  if (store) store.set({ autoSystemProxy: settings.autoSystemProxy });
-  return { ...settings };
-});
-
-ipcMain.handle('proxy:setBreakpoints', (_e, bp) => {
-  settings.breakOnRequest = !!bp.request;
-  settings.breakOnResponse = !!bp.response;
-  if (store) {
-    store.set({
-      breakOnRequest: settings.breakOnRequest,
-      breakOnResponse: settings.breakOnResponse
-    });
-  }
-  proxy.setBreakpoints({ request: settings.breakOnRequest, response: settings.breakOnResponse });
-  return { ...settings };
-});
-
-// ------------------------------------------------------------- IPC：会话 / 拦截
+// ------------------------------------------------------------- 会话 / 拦截
 
 ipcMain.handle('sessions:list', () => proxy.listSessions());
-
 ipcMain.handle('session:detail', (_e, id) => {
   const s = proxy.getSession(id);
   return s ? proxy.buildDetail(s) : null;
 });
-
-ipcMain.handle('session:clear', () => {
-  proxy.clearSessions();
-  return true;
-});
-
+ipcMain.handle('session:clear', () => { proxy.clearSessions(); return true; });
 ipcMain.handle('intercept:resolve', (_e, id, decision) => {
   proxy.resolveIntercept(id, decision);
   return true;
 });
 
-// ------------------------------------------------------------- IPC：抓包引擎
+// ------------------------------------------------------------- Npcap / dumpcap
 
-ipcMain.handle('engine:status', () => engineStatus());
+ipcMain.handle('engine:status', () => detectDriver());
 
-/** 打开官网下载页（不内置、不再分发 Npcap 安装器）。 */
 ipcMain.handle('engine:openDownload', () => {
   shell.openExternal('https://npcap.com/#download');
   return true;
 });
 
-/** 选择用户已从官网下载的 Npcap 安装包，并启动其官方图形向导（用户自行点击/UAC）。 */
 ipcMain.handle('engine:pickNpcap', async () => {
   const result = await dialog.showOpenDialog(win, {
     title: '选择已从 Npcap 官网下载的安装包',
@@ -321,47 +244,31 @@ ipcMain.handle('engine:pickNpcap', async () => {
     properties: ['openFile']
   });
   if (result.canceled || !result.filePaths.length) return { ok: false, code: 'canceled' };
-
   const exe = result.filePaths[0];
   try {
     const child = spawn(exe, [], { detached: true, stdio: 'ignore' });
     child.unref();
-    return { ok: true, path: exe, message: '已启动 Npcap 图形安装向导，请按提示完成安装（火绒拦截时请放行）。' };
+    return { ok: true, message: '已启动 Npcap 图形安装向导，请按提示完成安装（安全软件拦截时请放行）。' };
   } catch (e) {
     return { ok: false, message: `无法启动安装包：${e.message}` };
   }
 });
 
-ipcMain.handle('engine:openFolder', () => {
-  const dir = driverBaseDir();
-  shell.openPath(dir);
-  return dir;
+ipcMain.handle('engine:pickDumpcap', async () => {
+  const result = await dialog.showOpenDialog(win, {
+    title: '选择 dumpcap.exe（可来自 Wireshark 安装目录）',
+    filters: [{ name: 'dumpcap 可执行文件', extensions: ['exe'] }],
+    properties: ['openFile']
+  });
+  if (result.canceled || !result.filePaths.length) return { ok: false, code: 'canceled' };
+  const exe = result.filePaths[0];
+  setDumpcapPath(exe);
+  settings.dumpcapPath = exe;
+  if (store) store.set({ dumpcapPath: exe });
+  return { ok: true, path: exe, engine: detectDriver() };
 });
 
-/** 运行 PacketSpyCap 相关的固定提权脚本（白名单，不接受任意路径）。 */
-ipcMain.handle('engine:runScript', (_e, action) => {
-  const rel = DRIVER_SCRIPTS[action];
-  if (!rel) return { ok: false, message: '未知操作。' };
-  const script = path.join(driverBaseDir(), ...rel);
-  if (!fs.existsSync(script)) {
-    return { ok: false, message: `脚本不存在：${script}` };
-  }
-  try {
-    runElevatedScript(script);
-    return { ok: true, message: '已请求管理员权限，请在弹出的 UAC 与 PowerShell 窗口中操作。' };
-  } catch (e) {
-    return { ok: false, message: e.message };
-  }
-});
-
-// 兼容旧名称
-ipcMain.handle('driver:status', () => engineStatus());
-ipcMain.handle('driver:openDownload', () => {
-  shell.openExternal('https://npcap.com/#download');
-  return true;
-});
-
-// ------------------------------------------------------------- IPC：网卡嗅探
+// ------------------------------------------------------------- 网卡嗅探
 
 ipcMain.handle('sniffer:interfaces', () => sniffer.listInterfaces());
 ipcMain.handle('sniffer:start', (_e, iface) => ({ started: sniffer.start(iface), running: sniffer.running }));

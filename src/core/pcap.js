@@ -22,6 +22,15 @@ const MAX_PACKETS = 5000;
 const PSCAP_INDEX = -1;
 const PSCAP_SERVICE = 'PacketSpyCap';
 
+// 0.3 起产品采集通道统一为 Npcap/dumpcap；自研 PacketSpyCap 不在界面与自动流程中启用。
+const ENABLE_PSCAP = false;
+
+// 用户手动指定的 dumpcap.exe（例如随 Wireshark 安装的版本）。
+let customDumpcapPath = null;
+function setDumpcapPath(p) {
+  customDumpcapPath = p && fs.existsSync(p) ? p : null;
+}
+
 function dumpcapCandidates() {
   return [
     'C:\\Program Files\\Npcap\\dumpcap.exe',
@@ -31,6 +40,7 @@ function dumpcapCandidates() {
 }
 
 function findDumpcap() {
+  if (customDumpcapPath && fs.existsSync(customDumpcapPath)) return customDumpcapPath;
   return dumpcapCandidates().find((p) => fs.existsSync(p)) || null;
 }
 
@@ -171,9 +181,9 @@ class RawSniffer extends EventEmitter {
   listInterfaces() {
     return new Promise((resolve) => {
       const items = [];
-      const ps = detectPsCap();
+      const ps = ENABLE_PSCAP ? detectPsCap() : null;
 
-      if (ps.readerExists) {
+      if (ps && ps.readerExists) {
         items.push({
           index: PSCAP_INDEX,
           name: 'PacketSpyCap 全局捕获',
@@ -213,16 +223,14 @@ class RawSniffer extends EventEmitter {
     this.buf = Buffer.alloc(0);
     this.globalParsed = false;
 
-    // 显式选择自研引擎，或没有 dumpcap 但自研驱动可用时自动兜底。
-    if (Number(iface) === PSCAP_INDEX) {
+    // 显式选择自研引擎（仅在启用开关打开时）。
+    if (ENABLE_PSCAP && Number(iface) === PSCAP_INDEX) {
       return this._startPsReader();
     }
 
     const dumpcap = findDumpcap();
     if (!dumpcap) {
-      const ps = detectPsCap();
-      if (ps.available) return this._startPsReader();
-      this.emit('log', '未检测到可用抓包引擎（PacketSpyCap 驱动或 Npcap）。');
+      this.emit('log', '未找到 dumpcap。请安装 Npcap 与抓包命令行组件（或 Wireshark），或在设置中手动选择 dumpcap.exe。');
       return false;
     }
 
@@ -431,5 +439,7 @@ module.exports = {
   detectPsCap,
   findPsReader,
   isPsServiceRunning,
+  setDumpcapPath,
+  findDumpcap,
   PSCAP_INDEX
 };

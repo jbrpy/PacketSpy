@@ -1,7 +1,7 @@
 /**
- * preload.js —— 渲染进程与主进程之间的安全桥接（contextIsolation）
+ * preload.js —— 安全桥接（contextIsolation）
  */
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, clipboard } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   // 初始化 / 设置
@@ -12,31 +12,27 @@ contextBridge.exposeInMainWorld('api', {
   // 证书
   certStatus: () => ipcRenderer.invoke('cert:status'),
   installCert: () => ipcRenderer.invoke('cert:install'),
-  uninstallCert: () => ipcRenderer.invoke('cert:uninstall'),
   openCertInstaller: () => ipcRenderer.invoke('cert:openInstaller'),
   openCertFolder: () => ipcRenderer.invoke('cert:openFolder'),
 
-  // MITM 代理
+  // 代理
   startProxy: (port) => ipcRenderer.invoke('proxy:start', port),
   stopProxy: () => ipcRenderer.invoke('proxy:stop'),
   restoreSystemProxy: () => ipcRenderer.invoke('proxy:restore'),
   systemProxyStatus: () => ipcRenderer.invoke('proxy:systemStatus'),
   defaultBypass: () => ipcRenderer.invoke('proxy:defaultBypass'),
-  setAutoProxy: (auto) => ipcRenderer.invoke('proxy:setAutoProxy', auto),
-  setBreakpoints: (bp) => ipcRenderer.invoke('proxy:setBreakpoints', bp),
 
-  // MITM 会话
+  // 会话 / 拦截
   listSessions: () => ipcRenderer.invoke('sessions:list'),
   getSession: (id) => ipcRenderer.invoke('session:detail', id),
   clearSessions: () => ipcRenderer.invoke('session:clear'),
   resolveIntercept: (id, decision) => ipcRenderer.invoke('intercept:resolve', id, decision),
 
-  // 抓包引擎（Npcap 引导 / PacketSpyCap / 系统签名状态）
+  // Npcap / dumpcap
   engineStatus: () => ipcRenderer.invoke('engine:status'),
-  enginePickNpcap: () => ipcRenderer.invoke('engine:pickNpcap'),
   engineDownload: () => ipcRenderer.invoke('engine:openDownload'),
-  engineOpenFolder: () => ipcRenderer.invoke('engine:openFolder'),
-  engineRunScript: (action) => ipcRenderer.invoke('engine:runScript', action),
+  pickNpcap: () => ipcRenderer.invoke('engine:pickNpcap'),
+  pickDumpcap: () => ipcRenderer.invoke('engine:pickDumpcap'),
 
   // 网卡嗅探
   snifferInterfaces: () => ipcRenderer.invoke('sniffer:interfaces'),
@@ -46,7 +42,10 @@ contextBridge.exposeInMainWorld('api', {
   snifferDetail: (id) => ipcRenderer.invoke('sniffer:detail', id),
   snifferClear: () => ipcRenderer.invoke('sniffer:clear'),
 
-  // 推送事件
+  // 剪贴板
+  copyText: (text) => clipboard.writeText(String(text == null ? '' : text)),
+
+  // 事件
   onSession: (cb) => ipcRenderer.on('session-updated', (_e, s) => cb(s)),
   onIntercept: (cb) => ipcRenderer.on('intercept', (_e, d) => cb(d)),
   onLog: (cb) => ipcRenderer.on('log', (_e, t) => cb(t)),

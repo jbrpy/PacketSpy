@@ -142,12 +142,24 @@ class CertificateManager {
     return this._thumbExists(thumb, true) || this._thumbExists(thumb, false);
   }
 
-  /** 导出用于手动导入的证书文件，返回其路径 */
+  /** 导出用于手动导入的 PEM 证书文件，返回其路径 */
   getInstallerCertPath() {
     if (!this.rootCert) this.ensureRootCa();
     const crtPath = path.join(this.caDir, 'ca-install.crt');
     fs.writeFileSync(crtPath, this.rootCertPem, 'utf8');
     return crtPath;
+  }
+
+  /**
+   * 导出 DER 编码的 .cer（Windows 双击必然识别为证书，可直接进入导入向导）。
+   * 根 CA 仅在首次缺失时生成一次；这里只是同一证书的不同编码导出，不会新建 CA。
+   */
+  getInstallerCerPath() {
+    if (!this.rootCert) this.ensureRootCa();
+    const cerPath = path.join(this.caDir, 'PacketSpy-Root-CA.cer');
+    const derBytes = forge.asn1.toDer(forge.pki.certificateToAsn1(this.rootCert)).getBytes();
+    fs.writeFileSync(cerPath, Buffer.from(derBytes, 'binary'));
+    return cerPath;
   }
 
   /**

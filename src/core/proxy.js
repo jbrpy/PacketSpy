@@ -16,6 +16,7 @@ const net = require('net');
 const tls = require('tls');
 const zlib = require('zlib');
 const { EventEmitter } = require('events');
+const { shouldBreak } = require('./domain');
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -216,20 +217,27 @@ class MitmProxy extends EventEmitter {
     this.maxSessions = 2000;
     this.breakOnRequest = false;
     this.breakOnResponse = false;
+    this.breakFilter = ''; // 断点域名过滤；为空表示拦截全部
     this._pending = new Map(); // sessionId -> { stage, resolve }
     this._clients = new Set();
   }
 
   start() {
-    if (this.running) return;
-    this.server = net.createServer((sock) => this._onClient(sock).catch((err) => {
-      this.emit('log', `连接处理异常: ${err.stack || err.message}`);
-      sock.destroy();
-    }));
-    this.server.on('error', (err) => this.emit('log', `代理服务错误: ${err.message}`));
-    this.server.listen(this.port, '127.0.0.1', () => {
-      this.running = true;
-      this.emit('log', `代理已启动：127.0.0.1:${this.port}`);
+    if (this.running) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      this.server = net.createServer((sock) => this._onClient(sock).catch((err) => {
+        this.emit('log', `连接处理异常: ${err.stack || err.message}`);
+        sock.destroy();
+      }));
+      this.server.on('error', (err) => {
+        this.emit('log', `代理服务错误: ${err.message}`);
+        reject(err);
+      });
+      this.server.listen(this.port, '127.0.0.1', () => {
+        this.running = true;
+        this.emit('log', `代理已启动：127.0.0.1:${this.port}`);
+        resolve();
+      });
     });
   }
 
@@ -247,6 +255,15 @@ class MitmProxy extends EventEmitter {
   setBreakpoints({ request, response }) {
     this.breakOnRequest = !!request;
     this.breakOnResponse = !!response;
+  }
+
+  /** 设置断点域名过滤（仅影响是否挂起，不影响查看记录）。 */
+  setBreakFilter(text) {
+    this.breakFilter = String(text || '').trim();
+  }
+
+  _breakAllowed(session) {
+    return shouldBreak(session, this.breakFilter);
   }
 
   clearSessions() {
@@ -375,7 +392,7 @@ class MitmProxy extends EventEmitter {
     // 请求断点
     let reqHeaders = head.headers.map((h) => ({ ...h }));
     let finalReqBody = reqBodyDecoded;
-    if (this.breakOnRequest) {
+    if (this.breakOnRequest && this._breakAllowed(session)) {
       const decision = await this._awaitIntercept(session, 'request');
       if (!decision || decision.action === 'drop') {
         session.state = 'dropped';
@@ -446,7 +463,7 @@ class MitmProxy extends EventEmitter {
     // 响应断点
     let resHeaders = resHead.headers.map((h) => ({ ...h }));
     let finalResBody = resBody;
-    if (this.breakOnResponse) {
+    if (this.breakOnResponse && this._breakAllowed(session)) {
       const decision = await this._awaitIntercept(session, 'response');
       if (!decision || decision.action === 'drop') {
         session.state = 'dropped';
@@ -552,6 +569,8 @@ class MitmProxy extends EventEmitter {
       encrypted: data.encrypted,
       url: `${data.scheme}://${data.host}${portPart}${data.path}`,
       reqHeaders: data.reqHeaders,
+      referer: getHeader(data.reqHeaders, 'referer') || '',
+      origin: getHeader(data.reqHeaders, 'origin') || '',
       reqBody: data.reqBody,
       reqBodyText: bodyToText(data.reqBody),
       statusCode: 0,
@@ -604,6 +623,7 @@ class MitmProxy extends EventEmitter {
       path: session.path,
       scheme: session.scheme,
       encrypted: session.encrypted,
+      referer: session.referer || '',
       statusCode: session.statusCode,
       statusMessage: session.statusMessage,
       resType: session.resType,

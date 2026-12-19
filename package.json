@@ -1,7 +1,7 @@
 {
   "name": "packetspy",
   "productName": "截流 PacketSpy",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "截流 PacketSpy —— 本地全协议抓包、HTTPS 解密、拦截、查看与改包工具",
   "main": "src/main/main.js",
   "author": "PacketSpy",
@@ -24,14 +24,6 @@
       "!resources/npcap/**",
       "!vendor/**",
       "!driver/**"
-    ],
-    "extraResources": [
-      { "from": "driver/cap/package", "to": "driver/cap/package" },
-      { "from": "driver/cap/update-cap.ps1", "to": "driver/cap/update-cap.ps1" },
-      { "from": "driver/cap/uninstall-cap.ps1", "to": "driver/cap/uninstall-cap.ps1" },
-      { "from": "driver/enable-testsigning.ps1", "to": "driver/enable-testsigning.ps1" },
-      { "from": "driver/install-test-cert.ps1", "to": "driver/install-test-cert.ps1" },
-      { "from": "driver/packetspy-test.cer", "to": "driver/packetspy-test.cer" }
     ],
     "win": {
       "target": "nsis"
