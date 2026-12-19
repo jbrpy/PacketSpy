@@ -27,7 +27,7 @@ function defaultBypass() {
 
 function execReg(args) {
   return new Promise((resolve) => {
-    execFile(REG_EXE, args, { encoding: 'utf8', windowsHide: true }, (err, stdout) => {
+    execFile(REG_EXE, args, { encoding: 'utf8', windowsHide: true, timeout: 6000 }, (err, stdout) => {
       resolve({ stdout: stdout || '', code: err && err.code ? 1 : 0 });
     });
   });
@@ -54,7 +54,7 @@ async function readProxy() {
 
 function regAdd(args) {
   return new Promise((resolve, reject) => {
-    execFile(REG_EXE, ['add', REG, ...args, '/f'], { encoding: 'utf8', windowsHide: true }, (err) =>
+    execFile(REG_EXE, ['add', REG, ...args, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 6000 }, (err) =>
       err ? reject(err) : resolve());
   });
 }
@@ -62,7 +62,7 @@ function regAdd(args) {
 function regDeleteValue(name) {
   return new Promise((resolve) => {
     // 值不存在时 reg delete 返回非 0，这里统一视为“已不存在”，不报错。
-    execFile(REG_EXE, ['delete', REG, '/v', name, '/f'], { encoding: 'utf8', windowsHide: true }, () => resolve());
+    execFile(REG_EXE, ['delete', REG, '/v', name, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 6000 }, () => resolve());
   });
 }
 
@@ -76,7 +76,7 @@ function broadcastSettings() {
   ].join('');
   return new Promise((resolve) => {
     execFile(powershell(), ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { encoding: 'utf8', windowsHide: true }, () => resolve());
+      { encoding: 'utf8', windowsHide: true, timeout: 6000 }, () => resolve());
   });
 }
 

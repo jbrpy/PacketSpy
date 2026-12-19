@@ -35,7 +35,7 @@
     </aside>
 
     <div class="main-col">
-      <!-- ============ 抓包页 ============ -->
+      <!-- ============ 抓包页（单页融合） ============ -->
       <section class="page" id="pageCapture">
         <header class="topbar">
           <button id="toggleCapture" class="cta start">
@@ -61,7 +61,7 @@
             <input id="filter" class="filter" type="text"
               placeholder="过滤域名 / URL；开启断点时仅拦截该域名及其关联请求">
           </div>
-          <button id="clear" class="btn ghost">清空</button>
+          <button id="clear" class="btn ghost">全部清空</button>
         </header>
 
         <div class="cert-banner" id="certBanner" hidden>
@@ -76,75 +76,86 @@
           </div>
         </div>
 
-        <div class="subtabs">
-          <button class="subtab active" data-pane="http">HTTP(S) 会话 <span class="count" id="cntHttp">0</span></button>
-          <button class="subtab" data-pane="packet">网卡报文 <span class="count" id="cntPkt">0</span></button>
-
-          <div class="subtab-tools" id="packetTools" hidden>
-            <select id="ifaceSelect" class="select-sm"></select>
-            <span class="hint" id="snifferHint">选择网卡后，用左上角“开始捕获”统一启动</span>
-            <button id="btnNpcapDownload" class="btn ghost sm">Npcap 下载</button>
-            <button id="btnNpcapPick" class="btn ghost sm">安装包向导</button>
-            <button id="btnDumpcapPick" class="btn ghost sm">指定 dumpcap</button>
-          </div>
-        </div>
-
+        <!-- 同一工作区：左侧上下分栏（HTTP + 网卡），右侧共用详情 -->
         <div class="workspace">
-          <!-- HTTP -->
-          <div class="pane" id="paneHttp">
-            <div class="list-col" id="httpPanel">
-              <table class="grid">
-                <thead>
-                  <tr>
-                    <th>#</th><th>方法</th><th>域名</th><th>路径</th><th>状态</th>
-                    <th>类型</th><th>请求</th><th>响应</th><th>耗时</th>
-                  </tr>
-                </thead>
-                <tbody id="sessionRows">
-                  <tr class="empty-row"><td colspan="9">暂无会话 —— 点左上角“开始捕获”，并将系统代理指向本机</td></tr>
-                </tbody>
-              </table>
-            </div>
-            <div class="detail-col">
-              <div class="detail-tabs" id="detailTabs">
-                <button class="tab active" data-tab="overview">概览</button>
-                <button class="tab" data-tab="reqHeaders">请求头</button>
-                <button class="tab" data-tab="reqBody">请求体</button>
-                <button class="tab" data-tab="resHeaders">响应头</button>
-                <button class="tab" data-tab="resBody">响应体</button>
-              </div>
-              <div class="intercept-bar" id="interceptBar" hidden>
-                <div class="intercept-info"><span class="dot pause"></span><span id="interceptTitle">请求已挂起</span></div>
-                <div class="intercept-actions">
-                  <button id="btnReopenEditor" class="btn primary sm">打开编辑窗口</button>
+          <div class="list-split" id="listSplit">
+            <!-- HTTP 面板 -->
+            <div class="split-pane" id="httpPane">
+              <div class="pane-head">
+                <div class="pane-title">HTTP(S) 会话 <span class="count" id="cntHttp">0</span></div>
+                <div class="pane-tools">
+                  <span class="hint" id="httpHint">解密后的请求 / 响应</span>
+                  <button class="mini-btn" id="clearHttp">清空</button>
                 </div>
               </div>
-              <div class="detail-body" id="detailBody">
-                <div class="placeholder">选择左侧会话查看解密后的请求与响应</div>
+              <div class="list-col" id="httpPanel">
+                <table class="grid">
+                  <thead>
+                    <tr>
+                      <th>#</th><th>方法</th><th>域名</th><th>路径</th><th>状态</th>
+                      <th>类型</th><th>请求</th><th>响应</th><th>耗时</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sessionRows">
+                    <tr class="empty-row"><td colspan="9">暂无会话 —— 点左上角“开始捕获”，并将系统代理指向本机</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="splitter-h" id="hSplitter" title="拖拽调整上下高度"></div>
+
+            <!-- 网卡面板 -->
+            <div class="split-pane" id="packetPane">
+              <div class="pane-head">
+                <div class="pane-title">网卡报文 <span class="count" id="cntPkt">0</span></div>
+                <div class="pane-tools">
+                  <select id="ifaceSelect" class="select-sm"></select>
+                  <span class="hint" id="snifferHint">随“开始捕获”一并启动</span>
+                  <button id="btnNpcapDownload" class="btn ghost sm">Npcap 下载</button>
+                  <button id="btnNpcapPick" class="btn ghost sm">安装包向导</button>
+                  <button id="btnDumpcapPick" class="btn ghost sm">指定解析器</button>
+                  <button class="mini-btn" id="clearPkt">清空</button>
+                </div>
+              </div>
+              <div class="list-col" id="sniffPanel">
+                <table class="grid">
+                  <thead>
+                    <tr>
+                      <th>#</th><th>时间</th><th>协议</th><th>源地址:端口</th>
+                      <th>目的地址:端口</th><th>长度</th><th>标志</th>
+                    </tr>
+                  </thead>
+                  <tbody id="packetRows">
+                    <tr class="empty-row"><td colspan="7">暂无报文 —— 安装 Npcap 后随主开关自动开始网卡捕获</td></tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>
 
-          <!-- 网卡 -->
-          <div class="pane" id="panePacket" hidden>
-            <div class="list-col" id="sniffPanel">
-              <table class="grid">
-                <thead>
-                  <tr>
-                    <th>#</th><th>时间</th><th>协议</th><th>源地址:端口</th>
-                    <th>目的地址:端口</th><th>长度</th><th>标志</th>
-                  </tr>
-                </thead>
-                <tbody id="packetRows">
-                  <tr class="empty-row"><td colspan="7">暂无报文 —— 需要 Npcap / dumpcap 引擎，随“开始捕获”一并启动</td></tr>
-                </tbody>
-              </table>
+          <!-- 共用详情区 -->
+          <div class="detail-col">
+            <div class="detail-tabs" id="detailTabs">
+              <button class="tab active" data-tab="overview">概览</button>
+              <button class="tab" data-tab="reqHeaders">请求头</button>
+              <button class="tab" data-tab="reqBody">请求体</button>
+              <button class="tab" data-tab="resHeaders">响应头</button>
+              <button class="tab" data-tab="resBody">响应体</button>
             </div>
-            <div class="detail-col">
-              <div class="detail-tabs"><button class="tab active">报文详情</button></div>
-              <div class="detail-body" id="packetBody">
-                <div class="placeholder">选择报文查看十六进制；网卡层 TLS 载荷为密文，明文请查看 HTTP(S) 会话</div>
+            <div class="detail-tabs" id="packetTabs" hidden>
+              <button class="tab active">报文详情（HEX）</button>
+            </div>
+
+            <div class="intercept-bar" id="interceptBar" hidden>
+              <div class="intercept-info"><span class="dot pause"></span><span id="interceptTitle">请求已挂起</span></div>
+              <div class="intercept-actions">
+                <button id="btnReopenEditor" class="btn primary sm">打开编辑窗口</button>
               </div>
+            </div>
+
+            <div class="detail-body" id="detailBody">
+              <div class="placeholder">选择左侧 HTTP 会话或网卡报文查看详情<br>HTTP(S) 显示解密内容；网卡层 TLS 载荷为密文</div>
             </div>
           </div>
         </div>
@@ -161,9 +172,48 @@
       <!-- ============ 设置页 ============ -->
       <section class="page" id="pageSettings" hidden>
         <div class="page-scroll">
-          <div class="page-head"><h2>设置</h2><p>代理解密、根证书与 Npcap 采集引擎。</p></div>
+          <div class="page-head"><h2>设置</h2><p>外观、代理解密、根证书与 Npcap 采集引擎。</p></div>
 
           <div class="settings-grid">
+            <!-- 外观与页面 -->
+            <div class="card">
+              <div class="card-title">外观与页面</div>
+              <div class="form-row">
+                <label class="field">主题
+                  <select id="setTheme" class="select-sm">
+                    <option value="dark">深色</option>
+                    <option value="light">浅色</option>
+                  </select>
+                </label>
+                <label class="field">强调色
+                  <select id="setAccent" class="select-sm">
+                    <option value="blue">科技蓝</option>
+                    <option value="violet">极光紫</option>
+                    <option value="green">薄荷绿</option>
+                  </select>
+                </label>
+                <label class="field">密度
+                  <select id="setDensity" class="select-sm">
+                    <option value="comfortable">舒适</option>
+                    <option value="compact">紧凑</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field grow-range">字号 / 缩放
+                  <input id="setFontSize" type="range" min="12" max="15" step="1" value="13">
+                  <span class="range-val" id="setFontVal">13px</span>
+                </label>
+                <label class="field grow-range">HTTP 面板高度
+                  <input id="setHttpRatio" type="range" min="25" max="80" step="1" value="55">
+                  <span class="range-val" id="setRatioVal">55%</span>
+                </label>
+                <label class="chk"><input type="checkbox" id="setAutoScroll" checked> 新数据自动滚动到底部</label>
+              </div>
+              <p class="note">外观设置自动保存并立即生效；上下分栏也可直接拖动中间分隔条调整。</p>
+            </div>
+
+            <!-- 代理 -->
             <div class="card">
               <div class="card-title">代理与系统网络</div>
               <div class="form-row">
@@ -185,6 +235,7 @@
               </div>
             </div>
 
+            <!-- 证书 -->
             <div class="card">
               <div class="card-head">
                 <div class="card-title">根证书</div>
@@ -200,16 +251,18 @@
               <p class="note">根 CA 仅在首次缺失时生成一次；为各网站动态签发的站点证书会缓存复用，属正常现象。导入时选择“当前用户 → 受信任的根证书颁发机构”。</p>
             </div>
 
+            <!-- Npcap -->
             <div class="card">
               <div class="card-head">
-                <div class="card-title">网卡采集引擎（Npcap）</div>
+                <div class="card-title">网卡采集引擎（Npcap / wpcap）</div>
                 <span class="pill" id="npcapState">检测中</span>
               </div>
               <div class="sys-grid">
-                <div class="sys-item"><span class="k">Npcap 驱动/服务</span><span class="v" id="npcapSvc">—</span></div>
-                <div class="sys-item"><span class="k">dumpcap 解析器</span><span class="v" id="npcapDumpcap">—</span></div>
+                <div class="sys-item"><span class="k">Npcap 服务</span><span class="v" id="npcapSvc">—</span></div>
+                <div class="sys-item"><span class="k">wpcap 直连</span><span class="v" id="npcapWpcap">—</span></div>
+                <div class="sys-item"><span class="k">dumpcap 后备</span><span class="v" id="npcapDumpcap">—</span></div>
               </div>
-              <p class="note">本软件不内置、不解包、不静默分发 Npcap。请从官网下载并运行官方图形安装器；报文解析可使用随 Wireshark 安装的 dumpcap，或手动指定 dumpcap.exe。</p>
+              <p class="note">已改为直接调用 Npcap 的 wpcap.dll，<b>不再依赖 Wireshark 的 dumpcap</b>。本软件不内置、不解包、不静默分发 Npcap；请从官网安装官方图形安装器，或手动指定 dumpcap.exe 作为后备。退出程序只释放抓包句柄，不会停用 Npcap 系统服务。</p>
               <div class="card-actions wrap">
                 <button id="setNpcapDownload" class="btn primary">打开 Npcap 官网</button>
                 <button id="setNpcapPick" class="btn ghost">运行已下载安装包</button>
@@ -218,6 +271,7 @@
               </div>
             </div>
 
+            <!-- 关于 -->
             <div class="card">
               <div class="card-title">关于</div>
               <div class="sys-grid">
@@ -243,7 +297,7 @@
           <div class="editor-title" id="editorTitle">拦截编辑</div>
           <div class="editor-url" id="editorUrl"></div>
         </div>
-        <button class="icon-x" id="btnEditClose" title="关闭并原样放行">×</button>
+        <button class="icon-x" id="btnEditClose" title="关闭（暂不裁决）">×</button>
       </div>
 
       <div class="editor-body">

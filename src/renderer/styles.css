@@ -325,3 +325,98 @@ pre.body-view {
   .brand-text, .nav-item span:last-child, .side-status { display: none; }
   .nav-item { justify-content: center; }
 }
+
+/* ============================================================
+   0.4 单页融合分栏 / 外观主题 / 密度
+   ============================================================ */
+
+/* 左侧上下分栏容器（覆盖旧的双 pane 切换布局） */
+.list-split {
+  flex: 1.18; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  border-right: 1px solid var(--border-soft);
+}
+.split-pane { display: flex; flex-direction: column; min-height: 92px; overflow: hidden; }
+#httpPane { flex: var(--http-flex, 1.25) 1 0; }
+#packetPane { flex: var(--pkt-flex, 1) 1 0; }
+.split-pane .list-col { border-right: none; flex: 1 1 auto; }
+
+.pane-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 14px; background: var(--panel);
+  border-bottom: 1px solid var(--border-soft); flex-shrink: 0;
+}
+.pane-title { font-size: 12.5px; font-weight: 800; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.pane-title .count {
+  padding: 1px 7px; border-radius: 999px; background: var(--panel-3);
+  color: var(--faint); font-size: 10.5px; font-family: var(--mono);
+}
+.pane-tools { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pane-tools .hint { color: var(--faint); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pane-tools .select-sm { min-width: 170px; max-width: 260px; }
+
+.splitter-h {
+  height: 7px; flex-shrink: 0; cursor: row-resize; position: relative; z-index: 4;
+  background: var(--border-soft); transition: background .15s;
+}
+.splitter-h::after {
+  content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+  width: 42px; height: 2px; border-radius: 2px; background: var(--faint); opacity: .55;
+}
+.splitter-h:hover, .splitter-h.drag { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+body.resizing-v { user-select: none; cursor: row-resize; }
+
+/* 外观控件 */
+.grow-range { flex: 1 1 210px; min-width: 200px; }
+input[type="range"] { accent-color: var(--accent); width: 132px; height: 4px; }
+.range-val { font-family: var(--mono); color: var(--dim); min-width: 44px; font-size: 11.5px; }
+
+/* 强调色 */
+:root[data-accent="violet"] { --accent: #8b5cf6; --accent-2: #ec4899; }
+:root[data-accent="green"] { --accent: #10b981; --accent-2: #0ea5e9; }
+
+/* 紧凑密度 */
+.density-compact .grid td { padding: 4px 12px; }
+.density-compact .grid thead th { padding: 7px 12px; }
+.density-compact .topbar { padding: 8px 18px; gap: 10px; }
+.density-compact .pane-head { padding: 4px 12px; }
+.density-compact .detail-body { padding: 12px; }
+
+/* 浅色主题 */
+:root[data-theme="light"] {
+  --bg: #f2f6fb;
+  --sidebar: #e9eff7;
+  --panel: #ffffff;
+  --panel-2: #f3f7fc;
+  --panel-3: #e6edf6;
+  --border: #d6e0ec;
+  --border-soft: #e3eaf3;
+  --text: #1b2532;
+  --dim: #5c6a7c;
+  --faint: #8b98aa;
+  --shadow: 0 18px 50px rgba(35, 58, 92, .18);
+}
+:root[data-theme="light"] .topbar {
+  background: linear-gradient(180deg, #ffffff, #f3f7fc);
+}
+:root[data-theme="light"] .statusbar { background: #eef3f9; }
+:root[data-theme="light"] .grid tbody tr:hover { background: #eef5ff; }
+:root[data-theme="light"] .grid tbody tr.selected { background: #dcebff; }
+:root[data-theme="light"] .grid tbody tr.pending { background: #ece4ff; }
+:root[data-theme="light"] pre.body-view,
+:root[data-theme="light"] .code-area,
+:root[data-theme="light"] .bypass-box,
+:root[data-theme="light"] .cert-info,
+:root[data-theme="light"] .sys-item { background: #f5f8fc; }
+:root[data-theme="light"] .modal-editor {
+  background: linear-gradient(180deg, #ffffff, #f3f7fc);
+  border-color: #d6e0ec;
+}
+:root[data-theme="light"] .ctx-menu { background: #ffffff; border-color: #d6e0ec; }
+:root[data-theme="light"] .ctx-item:hover { background: #e6f0ff; }
+:root[data-theme="light"] .editor-url,
+:root[data-theme="light"] .detail-body { color: var(--text); }
+:root[data-theme="light"] .filter,
+:root[data-theme="light"] .field input,
+:root[data-theme="light"] .select-sm { background: #f5f8fc; }
+

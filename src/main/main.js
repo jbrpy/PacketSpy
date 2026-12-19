@@ -32,7 +32,15 @@ const DEFAULT_SETTINGS = {
   breakOnRequest: false,
   breakOnResponse: false,
   breakFilter: '',
-  dumpcapPath: ''
+  dumpcapPath: '',
+  appearance: {
+    theme: 'dark',
+    accent: 'blue',
+    fontSize: 13,
+    density: 'comfortable',
+    autoScroll: true,
+    httpRatio: 55
+  }
 };
 
 let win = null;
@@ -113,10 +121,43 @@ app.whenReady().then(() => {
 
 app.on('uncaughtException', (err) => bootLog(`uncaughtException: ${err.stack || err.message}`));
 
-app.on('window-all-closed', async () => {
-  if (proxy) proxy.stop();
-  if (sniffer) sniffer.stop();
-  if (systemProxy) await systemProxy.restore().catch(() => { /* 忽略 */ });
+// 单实例：避免多开同时改系统代理 / 抢占网卡句柄。
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
+}
+
+let shuttingDown = false;
+let cleaned = false;
+
+/**
+ * 统一清理：停止 MITM 代理、关闭 wpcap/dumpcap 抓包句柄、还原系统代理。
+ * 注意：不会停止或卸载 Npcap 系统驱动服务——它是共享的系统组件，
+ * 关闭本程序只需释放抓包句柄；系统代理必须还原，否则退出后无法上网。
+ */
+async function shutdown() {
+  if (cleaned) return;
+  cleaned = true;
+  try { if (proxy) proxy.stop(); } catch (e) { bootLog(`停止代理异常: ${e.message}`); }
+  try { if (sniffer) sniffer.stop(); } catch (e) { bootLog(`停止抓包异常: ${e.message}`); }
+  try { if (systemProxy) await systemProxy.restore(); } catch (e) { bootLog(`还原代理异常: ${e.message}`); }
+}
+
+app.on('before-quit', async (e) => {
+  if (shuttingDown) return;
+  e.preventDefault();
+  shuttingDown = true;
+  await shutdown();
+  app.exit(0);
+});
+
+app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 

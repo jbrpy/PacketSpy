@@ -1,21 +1,26 @@
 /**
- * renderer.js —— 截流 PacketSpy 0.3
- * 统一捕获工作区：HTTP(S) 解密会话 + 网卡报文；域名关联过滤；
- * 断点改包大弹窗；右键菜单；设置 / 证书 / Npcap。
+ * renderer.js —— 截流 PacketSpy 0.4
+ * 单页融合：HTTP(S) 会话 + 网卡报文上下分栏、共用详情；
+ * 域名关联过滤、断点改包弹窗、右键菜单、外观设置、wpcap 状态。
  */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
 const Domain = window.DomainUtil || null;
 
-// ------------------------------------------------------------ 状态
+const DEFAULT_APP = {
+  theme: 'dark', accent: 'blue', fontSize: 13,
+  density: 'comfortable', autoScroll: true, httpRatio: 55
+};
+
 const state = {
   settings: {},
+  appearance: { ...DEFAULT_APP },
   engine: null,
   cert: null,
   proxyRunning: false,
   sniffRunning: false,
-  pane: 'http',
+  detailKind: 'http',
   detailTab: 'overview',
   bodyHex: false,
   selectedSession: null,
@@ -23,12 +28,14 @@ const state = {
   sessions: new Map(),
   packets: new Map(),
   packetBuffer: [],
-  pending: new Map(), // sessionId -> { stage, snapshot }
+  pending: new Map(),
   editingId: null,
   editingStage: null,
   filterTimer: null,
   listTimer: null,
-  detailTimer: null
+  packetTimer: null,
+  detailTimer: null,
+  appSaveTimer: null
 };
 
 const RENDER_SESSION_LIMIT = 1000;
@@ -97,11 +104,9 @@ function hexView(hex) {
   }
   return escapeHtml(lines.join('\n'));
 }
-function setLog(text) {
-  if (text) $('logLine').textContent = text;
-}
+function setLog(text) { if (text) $('logLine').textContent = text; }
 
-// ------------------------------------------------------------ 导航 / 子页
+// ------------------------------------------------------------ 导航
 document.querySelectorAll('.nav-item').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.nav-item').forEach((b) => b.classList.toggle('active', b === btn));
@@ -111,21 +116,89 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
   });
 });
 
-document.querySelectorAll('.subtab').forEach((btn) => {
-  btn.addEventListener('click', () => switchPane(btn.dataset.pane));
-});
-function switchPane(pane) {
-  state.pane = pane;
-  document.querySelectorAll('.subtab').forEach((b) => b.classList.toggle('active', b.dataset.pane === pane));
-  $('paneHttp').hidden = pane !== 'http';
-  $('panePacket').hidden = pane !== 'packet';
-  $('packetTools').hidden = pane !== 'packet';
+// ------------------------------------------------------------ 外观设置
+function applyRatio(pct) {
+  const top = Math.min(80, Math.max(25, Number(pct) || 55));
+  const split = $('listSplit');
+  if (split) {
+    split.style.setProperty('--http-flex', (top / 100).toFixed(3));
+    split.style.setProperty('--pkt-flex', ((100 - top) / 100).toFixed(3));
+  }
+  $('setHttpRatio').value = top;
+  $('setRatioVal').textContent = `${top}%`;
 }
 
-// ------------------------------------------------------------ 会话过滤
-function currentFilter() {
-  return $('filter').value.trim();
+function applyAppearance(a) {
+  state.appearance = { ...DEFAULT_APP, ...(a || {}) };
+  const app = state.appearance;
+  const root = document.documentElement;
+  root.dataset.theme = app.theme;
+  root.dataset.accent = app.accent;
+  document.body.classList.toggle('density-compact', app.density === 'compact');
+  // Chromium 页面缩放，作为字号档位（Electron 即 Chromium）。
+  document.body.style.zoom = (Number(app.fontSize) / 13).toFixed(3);
+
+  $('setTheme').value = app.theme;
+  $('setAccent').value = app.accent;
+  $('setDensity').value = app.density;
+  $('setFontSize').value = app.fontSize;
+  $('setFontVal').textContent = `${app.fontSize}px`;
+  $('setAutoScroll').checked = app.autoScroll !== false;
+  applyRatio(app.httpRatio);
 }
+
+function scheduleSaveAppearance() {
+  clearTimeout(state.appSaveTimer);
+  state.appSaveTimer = setTimeout(() => {
+    window.api.saveSettings({ appearance: { ...state.appearance } });
+  }, 300);
+}
+
+function readAppearanceFromControls() {
+  state.appearance.theme = $('setTheme').value;
+  state.appearance.accent = $('setAccent').value;
+  state.appearance.density = $('setDensity').value;
+  state.appearance.fontSize = Number($('setFontSize').value);
+  state.appearance.autoScroll = $('setAutoScroll').checked;
+  state.appearance.httpRatio = Number($('setHttpRatio').value);
+  applyAppearance(state.appearance);
+  scheduleSaveAppearance();
+}
+
+['setTheme', 'setAccent', 'setDensity', 'setFontSize', 'setHttpRatio', 'setAutoScroll'].forEach((id) => {
+  $(id).addEventListener('input', readAppearanceFromControls);
+  $(id).addEventListener('change', readAppearanceFromControls);
+});
+
+// 拖拽分隔条调整上下高度
+(function setupSplitter() {
+  const bar = $('hSplitter');
+  const split = $('listSplit');
+  let dragging = false;
+  bar.addEventListener('mousedown', (e) => {
+    dragging = true;
+    bar.classList.add('drag');
+    document.body.classList.add('resizing-v');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const rect = split.getBoundingClientRect();
+    const pct = ((e.clientY - rect.top) / rect.height) * 100;
+    applyRatio(Math.min(80, Math.max(25, pct)));
+  });
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    bar.classList.remove('drag');
+    document.body.classList.remove('resizing-v');
+    state.appearance.httpRatio = Number($('setHttpRatio').value);
+    scheduleSaveAppearance();
+  });
+})();
+
+// ------------------------------------------------------------ 域名过滤
+function currentFilter() { return $('filter').value.trim(); }
 function sessionVisible(s) {
   const q = currentFilter();
   if (!q) return true;
@@ -137,14 +210,15 @@ function sessionVisible(s) {
 // ------------------------------------------------------------ HTTP 列表
 function scheduleListRender() {
   if (state.listTimer) return;
-  state.listTimer = setTimeout(() => {
-    state.listTimer = null;
-    renderSessionList();
-  }, 120);
+  state.listTimer = setTimeout(() => { state.listTimer = null; renderSessionList(); }, 120);
 }
 
 function renderSessionList() {
   const tbody = $('sessionRows');
+  const panel = $('httpPanel');
+  const atBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 40;
+  const keepScroll = panel.scrollTop;
+
   const all = [...state.sessions.values()].sort((a, b) => (a.seq || 0) - (b.seq || 0));
   const filtered = all.filter(sessionVisible);
   const shown = filtered.slice(-RENDER_SESSION_LIMIT);
@@ -155,7 +229,6 @@ function renderSessionList() {
       all.length ? '没有匹配该域名 / 关键字的会话' : '暂无会话 —— 点左上角“开始捕获”，并将系统代理指向本机'
     }</td></tr>`;
   } else {
-    const keepScroll = $('httpPanel').scrollTop;
     tbody.innerHTML = shown.map((s) => {
       const pending = state.pending.has(s.id) ? ' pending' : '';
       const selected = state.selectedSession === s.id ? ' selected' : '';
@@ -171,8 +244,10 @@ function renderSessionList() {
         <td class="time-cell">${fmtMs(s.durationMs)}</td>
       </tr>`;
     }).join('');
-    $('httpPanel').scrollTop = keepScroll;
   }
+
+  if (state.appearance.autoScroll !== false && atBottom) panel.scrollTop = panel.scrollHeight;
+  else panel.scrollTop = keepScroll;
 
   let up = 0, down = 0;
   all.forEach((s) => { up += Number(s.sizeReq) || 0; down += Number(s.sizeRes) || 0; });
@@ -186,9 +261,22 @@ $('sessionRows').addEventListener('click', (e) => {
   if (tr) selectSession(tr.dataset.id);
 });
 
+function showHttpTabs() {
+  state.detailKind = 'http';
+  $('detailTabs').hidden = false;
+  $('packetTabs').hidden = true;
+}
+function showPacketTabs() {
+  state.detailKind = 'packet';
+  $('detailTabs').hidden = true;
+  $('packetTabs').hidden = false;
+}
+
 async function selectSession(id) {
   state.selectedSession = id;
+  state.selectedPacket = null;
   state.bodyHex = false;
+  showHttpTabs();
   renderSessionList();
   const detail = await window.api.getSession(id);
   if (state.selectedSession !== id || !detail) return;
@@ -270,7 +358,7 @@ $('btnReopenEditor').addEventListener('click', () => {
   if (first) openEditor(first);
 });
 
-// ------------------------------------------------------------ 拦截改包弹窗
+// ------------------------------------------------------------ 拦截弹窗
 function headersToText(headers) {
   return (headers || []).map((h) => `${h.name}: ${h.value}`).join('\n');
 }
@@ -318,14 +406,9 @@ async function resolveEditor(action) {
     const headers = parseHeaders($('editorHeaders').value);
     const body = $('editorBody').value;
     const decision = { action: 'forward' };
-    if (stage === 'request') {
-      decision.request = { headers, body };
-    } else {
-      decision.response = {
-        statusCode: Number($('editorStatus').value) || undefined,
-        headers,
-        body
-      };
+    if (stage === 'request') decision.request = { headers, body };
+    else {
+      decision.response = { statusCode: Number($('editorStatus').value) || undefined, headers, body };
     }
     await window.api.resolveIntercept(id, decision);
   }
@@ -340,10 +423,7 @@ async function resolveEditor(action) {
 $('btnEditSend').addEventListener('click', () => resolveEditor('send'));
 $('btnEditPassthrough').addEventListener('click', () => resolveEditor('passthrough'));
 $('btnEditDrop').addEventListener('click', () => resolveEditor('drop'));
-$('btnEditClose').addEventListener('click', () => {
-  // 仅隐藏，不裁决；断点仍挂起，可通过“打开编辑窗口”回来。
-  closeEditorOnly();
-});
+$('btnEditClose').addEventListener('click', closeEditorOnly);
 
 window.api.onIntercept((data) => {
   state.pending.set(data.sessionId, { stage: data.stage, snapshot: data.snapshot });
@@ -413,18 +493,20 @@ function schedulePacketFlush() {
 }
 function flushPackets() {
   state.packetTimer = null;
-  if (!state.packetBuffer.length) return;
-  state.packetBuffer.forEach((p) => state.packets.set(p.id, p));
-  state.packetBuffer = [];
-
+  if (state.packetBuffer.length) {
+    state.packetBuffer.forEach((p) => state.packets.set(p.id, p));
+    state.packetBuffer = [];
+  }
   const all = [...state.packets.values()].sort((a, b) => (a.seq || 0) - (b.seq || 0));
   const shown = all.slice(-RENDER_PACKET_LIMIT);
   $('cntPkt').textContent = all.length;
   $('statPackets').textContent = `报文 ${all.length}`;
 
-  const tbody = $('packetRows');
-  const atBottom = $('sniffPanel').scrollTop + $('sniffPanel').clientHeight > $('sniffPanel').scrollHeight - 40;
-  tbody.innerHTML = shown.map((p) => `
+  const panel = $('sniffPanel');
+  const atBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 40;
+  const keep = panel.scrollTop;
+
+  $('packetRows').innerHTML = shown.map((p) => `
     <tr data-id="${escapeHtml(p.id)}" class="${state.selectedPacket === p.id ? 'selected' : ''}">
       <td class="size-cell">${p.seq ?? ''}</td>
       <td class="time-cell">${fmtTime(p.time)}</td>
@@ -434,19 +516,24 @@ function flushPackets() {
       <td class="size-cell">${p.length ?? ''}</td>
       <td class="size-cell">${escapeHtml(p.flags || '')}</td>
     </tr>`).join('');
-  if (atBottom) $('sniffPanel').scrollTop = $('sniffPanel').scrollHeight;
+
+  if (state.appearance.autoScroll !== false && atBottom) panel.scrollTop = panel.scrollHeight;
+  else panel.scrollTop = keep;
 }
 
 $('packetRows').addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-id]');
   if (tr) selectPacket(tr.dataset.id);
 });
+
 async function selectPacket(id) {
   state.selectedPacket = id;
+  state.selectedSession = null;
+  showPacketTabs();
   flushPackets();
   const p = await window.api.snifferDetail(id);
   if (!p) return;
-  $('packetBody').innerHTML = `
+  $('detailBody').innerHTML = `
     <div class="meta-grid" style="margin-bottom:14px">
       <div class="meta-item"><div class="k">协议</div><div class="v">${escapeHtml(p.protocol)}</div></div>
       <div class="meta-item"><div class="k">时间</div><div class="v">${escapeHtml(p.time)}</div></div>
@@ -457,8 +544,9 @@ async function selectPacket(id) {
     </div>
     <div class="body-toolbar"><span class="hint">十六进制转储</span></div>
     <pre class="body-view">${hexView(p.hex)}</pre>
-    <p class="note" style="margin-top:12px">网卡层捕获的 TLS 载荷为加密字节；解密后的 HTTP(S) 明文请查看“HTTP(S) 会话”标签。</p>`;
+    <p class="note" style="margin-top:12px">网卡层捕获的 TLS 载荷为加密字节；解密后的 HTTP(S) 明文请点选上方会话查看。</p>`;
 }
+
 $('packetRows').addEventListener('contextmenu', async (e) => {
   const tr = e.target.closest('tr[data-id]');
   if (!tr) return;
@@ -485,6 +573,28 @@ window.api.onSnifferPacket((p) => {
 });
 window.api.onSnifferLog((t) => setLog(t));
 
+// ------------------------------------------------------------ 清空
+async function clearHttp() {
+  state.sessions.clear();
+  state.selectedSession = null;
+  await window.api.clearSessions();
+  showHttpTabs();
+  $('detailBody').innerHTML = '<div class="placeholder">选择会话查看解密后的请求与响应</div>';
+  renderSessionList();
+}
+async function clearPkt() {
+  state.packets.clear();
+  state.packetBuffer = [];
+  state.selectedPacket = null;
+  await window.api.snifferClear();
+  showPacketTabs();
+  $('detailBody').innerHTML = '<div class="placeholder">选择报文查看十六进制转储</div>';
+  flushPackets();
+}
+$('clearHttp').addEventListener('click', clearHttp);
+$('clearPkt').addEventListener('click', clearPkt);
+$('clear').addEventListener('click', async () => { await clearHttp(); await clearPkt(); });
+
 // ------------------------------------------------------------ 统一捕获开关
 function updateCaptureUi() {
   const on = state.proxyRunning || state.sniffRunning;
@@ -502,15 +612,20 @@ function updateCaptureUi() {
 async function refreshEngine() {
   const eng = await window.api.engineStatus();
   state.engine = eng;
-  const ready = !!(eng && eng.dumpcapReady);
-  $('npcapState').className = `pill ${ready ? 'ok' : 'warn'}`;
-  $('npcapState').textContent = ready ? 'dumpcap 可用' : '采集未就绪';
-  $('npcapSvc').textContent = eng && (eng.serviceInstalled || eng.npcapService) ? 'Npcap 服务已安装' : '未检测到 Npcap 服务';
-  $('npcapDumpcap').textContent = (eng && eng.dumpcap) || '未找到（可指定 Wireshark 目录中的 dumpcap.exe）';
+  const ready = !!(eng && (eng.captureReady ?? eng.dumpcapReady));
+  const wpcapOk = !!(eng && eng.wpcapReady);
 
-  const hint = $('snifferHint');
-  if (ready) hint.textContent = '引擎就绪，随“开始捕获”启动网卡采集';
-  else hint.textContent = '未找到 dumpcap：可安装 Npcap/Wireshark，或点“指定 dumpcap”；不影响代理抓包';
+  $('npcapState').className = `pill ${ready ? 'ok' : 'warn'}`;
+  $('npcapState').textContent = ready ? (wpcapOk ? 'wpcap 可用' : 'dumpcap 可用') : '采集未就绪';
+  $('npcapSvc').textContent = eng && (eng.serviceInstalled || eng.npcapService) ? 'npcap 服务已安装' : '未检测到 npcap 服务';
+  $('npcapWpcap').textContent = wpcapOk
+    ? `可用 · ${String(eng.wpcapVersion || '').split(',')[0]}`
+    : '不可用（未找到 wpcap.dll）';
+  $('npcapDumpcap').textContent = (eng && eng.dumpcap) || '未找到（可选后备，可手动指定）';
+
+  $('snifferHint').textContent = ready
+    ? (wpcapOk ? 'wpcap 直连就绪，随主开关启动' : 'dumpcap 就绪，随主开关启动')
+    : '未就绪：可安装 Npcap 或指定 dumpcap；不影响代理抓包';
   return eng;
 }
 
@@ -527,29 +642,25 @@ async function loadInterfaces() {
           const value = typeof it === 'object' && it.index != null ? it.index : name;
           return `<option value="${escapeHtml(String(value))}">${escapeHtml(desc)}</option>`;
         }).join('')
-      : '<option value="">未发现网卡 / 需 Npcap</option>';
+      : '<option value="">未发现网卡 / 需安装 Npcap</option>';
     if (cur) sel.value = cur;
   } catch { /* 忽略 */ }
 }
 
 $('toggleCapture').addEventListener('click', async () => {
-  if (state.proxyRunning || state.sniffRunning) {
-    await stopAll();
-  } else {
-    await startAll();
-  }
+  if (state.proxyRunning || state.sniffRunning) await stopAll();
+  else await startAll();
 });
 
 async function startAll() {
   const port = Number($('port').value) || 8888;
-  const patch = {
+  state.settings = await window.api.saveSettings({
     port,
     autoSystemProxy: $('autoProxy').checked,
     breakOnRequest: $('bpReq').checked,
     breakOnResponse: $('bpRes').checked,
     breakFilter: currentFilter()
-  };
-  state.settings = await window.api.saveSettings(patch);
+  });
 
   try {
     const r = await window.api.startProxy(port);
@@ -560,20 +671,21 @@ async function startAll() {
     setLog(`代理启动异常：${e.message || e}`);
   }
 
-  // 网卡采集：不可用时仅提示，不阻断代理。
   try {
     const eng = await refreshEngine();
-    if (eng && eng.dumpcapReady) {
+    const ready = !!(eng && (eng.captureReady ?? eng.dumpcapReady));
+    if (ready) {
       const iface = $('ifaceSelect').value;
       if (iface) {
         const sr = await window.api.snifferStart(iface);
         state.sniffRunning = !!(sr && sr.running);
-        setLog(state.sniffRunning ? `网卡采集已启动：${iface}` : '网卡采集未启动（可能需要管理员权限或 Npcap）');
+        const label = $('ifaceSelect').selectedOptions[0]?.text || iface;
+        setLog(state.sniffRunning ? `网卡采集已启动：${label}` : '网卡采集未启动（可能需要管理员权限或 Npcap 权限）');
       } else {
         setLog('未选择网卡，本次仅代理抓包');
       }
     } else {
-      setLog('Npcap/dumpcap 未就绪，本次仅代理抓取 HTTP(S)；可在“设置 → Npcap”配置');
+      setLog('Npcap/wpcap 未就绪，本次仅代理抓取 HTTP(S)；可在“设置 → Npcap”配置');
     }
   } catch (e) {
     setLog(`网卡采集异常：${e.message || e}`);
@@ -587,34 +699,15 @@ async function stopAll() {
   state.proxyRunning = false;
   state.sniffRunning = false;
   updateCaptureUi();
-  setLog('捕获已停止，系统代理已还原');
+  setLog('捕获已停止，系统代理已还原，网卡句柄已释放');
 }
 
-$('clear').addEventListener('click', async () => {
-  if (state.pane === 'http') {
-    state.sessions.clear();
-    state.selectedSession = null;
-    await window.api.clearSessions();
-    $('detailBody').innerHTML = '<div class="placeholder">选择左侧会话查看解密后的请求与响应</div>';
-    renderSessionList();
-  } else {
-    state.packets.clear();
-    state.packetBuffer = [];
-    state.selectedPacket = null;
-    await window.api.snifferClear();
-    $('packetBody').innerHTML = '<div class="placeholder">选择报文查看十六进制</div>';
-    flushPackets();
-  }
-});
-
-// 过滤：本地关联显示 + 同步为断点域名（防抖）
+// 过滤：本地关联显示 + 同步断点域名
 $('filter').addEventListener('input', () => {
   renderSessionList();
   clearTimeout(state.filterTimer);
   const q = currentFilter();
-  state.filterTimer = setTimeout(() => {
-    window.api.saveSettings({ breakFilter: q });
-  }, 300);
+  state.filterTimer = setTimeout(() => window.api.saveSettings({ breakFilter: q }), 300);
 });
 ['bpReq', 'bpRes', 'autoProxy'].forEach((id) => {
   $(id).addEventListener('change', () => {
@@ -661,9 +754,7 @@ function renderCert(c) {
   $('sideCertDot').className = `dot ${trusted ? 'ok' : 'warn'}`;
   $('sideCertText').textContent = trusted ? '证书已信任' : '证书未信任';
 }
-async function recheckCert() {
-  renderCert(await window.api.certStatus());
-}
+async function recheckCert() { renderCert(await window.api.certStatus()); }
 $('certInstall').addEventListener('click', async () => {
   const r = await window.api.installCert();
   if (r && r.message) setLog(r.message);
@@ -675,7 +766,7 @@ $('setCertRecheck').addEventListener('click', recheckCert);
 $('setCertManual').addEventListener('click', () => window.api.openCertInstaller());
 $('setCertFolder').addEventListener('click', () => window.api.openCertFolder());
 
-// ------------------------------------------------------------ 设置：代理
+// ------------------------------------------------------------ 代理设置
 async function refreshSys() {
   try {
     const s = await window.api.systemProxyStatus();
@@ -713,19 +804,16 @@ $('btnProxyRefresh').addEventListener('click', refreshSys);
 // ------------------------------------------------------------ Npcap
 $('setNpcapDownload').addEventListener('click', () => window.api.engineDownload());
 $('btnNpcapDownload').addEventListener('click', () => window.api.engineDownload());
-$('setNpcapPick').addEventListener('click', async () => {
+async function pickNpcap() {
   const r = await window.api.pickNpcap();
   if (r && r.message) setLog(r.message);
-});
-$('btnNpcapPick').addEventListener('click', async () => {
-  const r = await window.api.pickNpcap();
-  if (r && r.message) setLog(r.message);
-});
+}
+$('setNpcapPick').addEventListener('click', pickNpcap);
+$('btnNpcapPick').addEventListener('click', pickNpcap);
 async function pickDumpcap() {
   const r = await window.api.pickDumpcap();
   if (r && r.ok) {
     setLog(`已指定 dumpcap：${r.path}`);
-    if (r.engine) { state.engine = r.engine; }
     await refreshEngine();
     await loadInterfaces();
   }
@@ -740,24 +828,27 @@ $('setOpenData').addEventListener('click', () => window.api.openCertFolder());
 window.api.onSession((s) => {
   state.sessions.set(s.id, s);
   scheduleListRender();
-  if (state.selectedSession === s.id && !state.editingId) {
+  if (state.selectedSession === s.id && state.detailKind === 'http' && !state.editingId) {
     clearTimeout(state.detailTimer);
     state.detailTimer = setTimeout(async () => {
       const d = await window.api.getSession(s.id);
-      if (d && state.selectedSession === s.id && !state.editingId) renderDetail(d);
+      if (d && state.selectedSession === s.id && !state.editingId && state.detailKind === 'http') renderDetail(d);
     }, 200);
   }
 });
 window.api.onLog((t) => setLog(t));
 
-// ------------------------------------------------------------ 启动初始化
+// ------------------------------------------------------------ 启动
 (async function init() {
   try {
     const info = await window.api.init();
     state.settings = info.settings || {};
     state.cert = info.cert;
     state.engine = info.engine;
-    $('setVersion').textContent = `v${info.version || '0.3.0'}`;
+    $('setVersion').textContent = `v${info.version || '0.4.0'}`;
+
+    state.appearance = { ...DEFAULT_APP, ...(state.settings.appearance || {}) };
+    applyAppearance(state.appearance);
 
     const s = state.settings;
     $('port').value = s.port || 8888;
@@ -771,6 +862,7 @@ window.api.onLog((t) => setLog(t));
 
     renderCert(info.cert);
     renderSessionList();
+    flushPackets();
     updateCaptureUi();
     refreshEngine();
     loadInterfaces();
@@ -784,7 +876,7 @@ window.api.onLog((t) => setLog(t));
     (pkts || []).forEach((p) => state.packets.set(p.id, p));
     flushPackets();
 
-    setLog('就绪：点“开始捕获”同时启动代理解密与网卡采集');
+    setLog('就绪：点“开始捕获”同时启动代理解密与 wpcap 网卡采集');
   } catch (e) {
     setLog(`初始化失败：${e.message || e}`);
   }

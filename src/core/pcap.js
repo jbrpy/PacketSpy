@@ -13,6 +13,7 @@ const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
+const wpcap = require('./wpcap');
 
 const PROTO_NAME = { 1: 'ICMP', 6: 'TCP', 17: 'UDP' };
 const MAX_PACKETS = 5000;
@@ -124,21 +125,28 @@ function detectPsCap() {
   };
 }
 
-/** 检测可用抓包引擎；兼容旧的 Npcap 字段。 */
+/** 检测可用抓包引擎；wpcap 直连优先，dumpcap 作为后备；兼容旧字段。 */
 function detectDriver() {
   const dumpcap = findDumpcap();
   const npcapDir = findNpcapDir();
   const npcapService = isNpcapServiceInstalled();
   const npcapFiles = npcapDirHasFiles(npcapDir);
-  // 驱动级安装：服务已注册、目录含真实驱动文件，或存在 dumpcap。
-  const npcapInstalled = npcapService || npcapFiles || !!dumpcap;
+  const wpcapReady = wpcap.isAvailable();
+  const wpcapVersion = wpcapReady ? wpcap.version() : '';
+  // 只要服务、运行库、dumpcap 或 wpcap 任一可用，即视为已安装 Npcap 能力。
+  const npcapInstalled = npcapService || npcapFiles || !!dumpcap || wpcapReady;
+  // 真正能开始抓包：wpcap 直连或 dumpcap 解析器。
+  const captureReady = wpcapReady || !!dumpcap;
   const npcap = {
     installed: npcapInstalled,
     dumpcap,
     dir: npcapDir,
     service: 'npcap',
     serviceInstalled: npcapService,
-    dumpcapReady: !!dumpcap
+    wpcapReady,
+    wpcapVersion,
+    captureReady,
+    dumpcapReady: captureReady
   };
   const pscap = detectPsCap();
   const installed = npcap.installed || pscap.available;
@@ -146,10 +154,13 @@ function detectDriver() {
     ...npcap,
     npcap,
     npcapService,
+    wpcapReady,
+    wpcapVersion,
+    captureReady,
     pscap,
     installed,
     anyInstalled: installed,
-    engine: pscap.available ? 'packetspycap' : (dumpcap ? 'npcap' : null)
+    engine: wpcapReady ? 'wpcap' : (dumpcap ? 'dumpcap' : (pscap.available ? 'packetspycap' : null))
   };
 }
 
@@ -175,6 +186,7 @@ class RawSniffer extends EventEmitter {
     this.running = false;
     this.iface = null;
     this.engine = null;
+    this.wpcapCapture = null;
   }
 
   /** 列出网卡：自研全局捕获项（若读取器存在）+ dumpcap 网卡列表。 */
@@ -192,6 +204,19 @@ class RawSniffer extends EventEmitter {
             : 'PacketSpyCap（驱动未运行，需测试模式并加载）',
           engine: 'packetspycap'
         });
+      }
+
+      // 优先使用 wpcap 直连枚举（不依赖 dumpcap/Wireshark）。
+      if (wpcap.isAvailable()) {
+        const devs = wpcap.listDevices();
+        if (devs.length) {
+          resolve(devs.map((d) => ({
+            name: d.name,
+            description: d.description || d.name,
+            engine: 'wpcap'
+          })));
+          return;
+        }
       }
 
       const dumpcap = findDumpcap();
@@ -226,6 +251,12 @@ class RawSniffer extends EventEmitter {
     // 显式选择自研引擎（仅在启用开关打开时）。
     if (ENABLE_PSCAP && Number(iface) === PSCAP_INDEX) {
       return this._startPsReader();
+    }
+
+    // wpcap 直连：设备名为 \Device\NPF_{GUID} 或 NPF_Loopback。
+    if (wpcap.isAvailable() && typeof iface === 'string' &&
+        /NPF_|\\Device\\/i.test(iface)) {
+      return this._startWpcap(iface);
     }
 
     const dumpcap = findDumpcap();
@@ -294,7 +325,35 @@ class RawSniffer extends EventEmitter {
     return true;
   }
 
+  /** 通过 wpcap.dll 直接抓帧，帧交给与 pcap 记录相同的解析器。 */
+  _startWpcap(device) {
+    this.engine = 'wpcap';
+    try {
+      this.wpcapCapture = new wpcap.WpcapCapture(device, {
+        onFrame: (frame, sec, usec, origLen) => {
+          this._parseRecord(frame, sec, usec, origLen);
+        },
+        onError: (msg) => {
+          this.emit('log', `wpcap: ${msg}`);
+          this.running = false;
+        }
+      });
+    } catch (e) {
+      this.emit('log', `wpcap 初始化失败：${e.message}`);
+      this.running = false;
+      return false;
+    }
+    const ok = this.wpcapCapture.start();
+    this.running = !!ok;
+    if (ok) this.emit('log', `网卡嗅探已启动（wpcap 直连：${device}）`);
+    return ok;
+  }
+
   stop() {
+    if (this.wpcapCapture) {
+      try { this.wpcapCapture.stop(); } catch { /* 忽略 */ }
+      this.wpcapCapture = null;
+    }
     if (this.proc) {
       try { this.proc.kill(); } catch { /* 忽略 */ }
       this.proc = null;
