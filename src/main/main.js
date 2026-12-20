@@ -14,7 +14,8 @@ const { MitmProxy } = require('../core/proxy');
 const { SystemProxy, defaultBypass } = require('../core/proxy-settings');
 const { detectDriver, setDumpcapPath } = require('../core/pcap');
 const { SnifferClient } = require('../core/sniffer-client');
-const { WdBlocker, resolveWdDir, isElevatedSync } = require('../core/wd-engine');
+const { WdQueue, resolveWdDir, isElevatedSync } = require('../core/wd-engine');
+const { WdClient } = require('../core/wd-client');
 const { SettingsStore } = require('../core/settings-store');
 
 const dataDir = path.join(app.getPath('appData'), 'PacketSpy');
@@ -42,6 +43,11 @@ const DEFAULT_SETTINGS = {
   breakFilter: '',
   dumpcapPath: '',
   wdRules: [],
+  // v0.6.0 网卡数据面：DNS 学习 / 域名阻断 / hosts 式劫持 / 明文 HTTP 等长替换
+  wdDnsLearn: false,
+  wdBlockDomains: [],
+  wdDnsHijack: [],
+  wdHttpRules: [],
   appearance: {
     theme: 'dark',
     accent: 'blue',
@@ -63,8 +69,60 @@ let settings = { ...DEFAULT_SETTINGS };
 let rendererGone = false;
 // 启动时代理异常自愈的 Promise，供 app:init 等待并提示渲染层。
 let proxyRecovery = null;
-// WinDivert 网卡层阻断句柄（内核 DROP 过滤器），同一时刻最多一个活动规则集。
-let wdBlocker = null;
+// WinDivert 数据面客户端（独立子进程收包/改包/回注），同一时刻最多一个活动实例。
+let wdClient = null;
+let wdStats = null;
+const wdDnsMap = new Map(); // 学习到的 domain -> Set<ip>
+const WD_DNS_MAX_DOMAINS = 1000;
+
+function wdAvailable() {
+  try { return new WdQueue().available(); } catch { return false; }
+}
+
+function ensureWdClient() {
+  if (wdClient) return wdClient;
+  wdClient = new WdClient();
+  wdClient.on('stats', (s) => {
+    wdStats = s;
+    if (win && !win.isDestroyed()) win.webContents.send('wd:stats', s);
+  });
+  wdClient.on('dns', (items) => {
+    for (const it of items || []) {
+      if (!it || !it.domain) continue;
+      let set = wdDnsMap.get(it.domain);
+      if (!set) {
+        set = new Set();
+        wdDnsMap.set(it.domain, set);
+      }
+      for (const ip of it.ips || []) set.add(ip);
+    }
+    while (wdDnsMap.size > WD_DNS_MAX_DOMAINS) {
+      const firstKey = wdDnsMap.keys().next().value;
+      wdDnsMap.delete(firstKey);
+    }
+    if (win && !win.isDestroyed()) win.webContents.send('wd:dns', wdDnsSnapshot());
+  });
+  wdClient.on('log', (m) => {
+    const text = m && m.message ? m.message : `WinDivert 事件：${m && m.event}`;
+    bootLog(`wd-child ${m && m.event}: ${m && m.message || ''}`);
+    if (win && !win.isDestroyed()) win.webContents.send('wd:log', text);
+  });
+  wdClient.on('crashed', ({ code, signal } = {}) => {
+    wdStats = null;
+    bootLog(`wd 数据面子进程异常退出 code=${code} signal=${signal}`);
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('wd:log', `网卡引擎子进程已退出（${code || signal}），过滤器由系统自动回收，网络不受残留影响。`);
+      win.webContents.send('wd:crashed', { code, signal });
+    }
+  });
+  return wdClient;
+}
+
+function wdDnsSnapshot() {
+  const out = [];
+  for (const [domain, set] of wdDnsMap) out.push({ domain, ips: Array.from(set) });
+  return out.sort((a, b) => a.domain.localeCompare(b.domain));
+}
 
 function syncProxySettings() {
   if (!proxy) return;
@@ -249,8 +307,8 @@ async function shutdown() {
       bootLog('shutdown 同步兜底还原系统代理完成');
     }
   } catch (e) { bootLog(`同步还原代理异常: ${e.message}`); }
-  // 关闭网卡阻断句柄（若启用），驱动规则随即失效。
-  try { if (wdBlocker) wdBlocker.stop(); } catch (e) { bootLog(`关闭网卡阻断异常: ${e.message}`); }
+  // 停止网卡数据面子进程（若启用），驱动句柄与过滤器随即回收。
+  try { if (wdClient) await wdClient.stop(); } catch (e) { bootLog(`关闭网卡引擎异常: ${e.message}`); }
   bootLog('shutdown 结束');
 }
 
@@ -491,25 +549,46 @@ ipcMain.handle('sniffer:clear', () => { sniffer.clear(); return true; });
 // ------------------------------------------------------------- WinDivert 网卡阻断
 
 function wdStatus() {
-  const base = wdBlocker
-    ? wdBlocker.status()
-    : {
-        running: false,
-        elevated: isElevatedSync(),
-        available: false,
-        dllDir: resolveWdDir(),
-        filter: '',
-        ruleCount: 0,
-        startedAt: 0
-      };
-  // 未创建句柄时也要如实反映运行时文件是否齐全。
-  if (!wdBlocker) {
-    try {
-      const probe = new WdBlocker();
-      base.available = probe.available();
-    } catch { /* 忽略 */ }
+  const running = !!(wdClient && wdClient.isRunning());
+  return {
+    running,
+    elevated: isElevatedSync(),
+    available: wdAvailable(),
+    dllDir: resolveWdDir(),
+    filter: wdClient && wdClient.config ? (wdClient.lastFilter || '') : '',
+    startedAt: wdStats && wdStats.startedAt ? wdStats.startedAt : 0,
+    stats: wdStats || null,
+    dns: wdDnsSnapshot(),
+    savedRules: Array.isArray(settings.wdRules) ? settings.wdRules : [],
+    dnsLearn: !!settings.wdDnsLearn,
+    blockDomains: Array.isArray(settings.wdBlockDomains) ? settings.wdBlockDomains : [],
+    dnsHijack: Array.isArray(settings.wdDnsHijack) ? settings.wdDnsHijack : [],
+    httpRules: Array.isArray(settings.wdHttpRules) ? settings.wdHttpRules : []
+  };
+}
+
+/** 校验明文 HTTP 等长替换：按 UTF-8 字节必须完全等长，否则跨包/长度变化会破坏 TCP 序号。 */
+function validateHttpRules(httpRules) {
+  for (const h of httpRules || []) {
+    if (!h || h.enabled === false) continue;
+    const find = String(h.find || '');
+    const replace = String(h.replace == null ? '' : h.replace);
+    if (!find) return `HTTP 替换规则“${h.name || ''}”的查找内容不能为空。`;
+    if (Buffer.byteLength(find, 'utf8') !== Buffer.byteLength(replace, 'utf8')) {
+      return `HTTP 替换“${find}”→“${replace}”必须等长（UTF-8 字节数相同）。变长修改请使用 HTTP 断点改包。`;
+    }
+    const port = Number(h.port) || 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return `HTTP 替换端口非法：${h.port}`;
   }
-  return { ...base, savedRules: Array.isArray(settings.wdRules) ? settings.wdRules : [] };
+  return null;
+}
+
+function validateHijack(hijack) {
+  for (const h of hijack || []) {
+    if (!h || !String(h.domain || '').trim()) return 'DNS 劫持规则缺少域名。';
+    if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(String(h.ip || '').trim())) return `DNS 劫持“${h.domain}”的目标 IP 非法：${h.ip}`;
+  }
+  return null;
 }
 
 async function resolveRuleIps(rule) {
@@ -539,18 +618,36 @@ ipcMain.handle('wd:resolve', async (_e, host) => {
   }
 });
 
-ipcMain.handle('wd:start', async (_e, rules) => {
+ipcMain.handle('wd:start', async (_e, payload) => {
   try {
     if (!isElevatedSync()) {
-      return { ok: false, code: 'elevation', message: '网卡层阻断需要管理员权限加载 WinDivert 驱动。' };
+      return { ok: false, code: 'elevation', message: '网卡层能力需要管理员权限加载 WinDivert 驱动。' };
     }
-    if (!Array.isArray(rules) || !rules.length) {
-      return { ok: false, message: '请先添加至少一条阻断规则（地址或端口）。' };
+
+    // 兼容旧版直接传 rules 数组。
+    const cfg = Array.isArray(payload) ? { rules: payload } : (payload || {});
+    const rules = Array.isArray(cfg.rules) ? cfg.rules : [];
+    const blockDomains = (cfg.blockDomains || []).map((s) => String(s || '').trim()).filter(Boolean);
+    const dnsHijack = cfg.dnsHijack || [];
+    const httpRules = cfg.httpRules || [];
+    const dnsLearn = !!cfg.dnsLearn;
+
+    if (!rules.length && !blockDomains.length && !dnsHijack.length
+        && !httpRules.some((h) => h && h.enabled !== false) && !dnsLearn) {
+      return { ok: false, message: '请至少启用一项网卡能力：IP/端口阻断、域名阻断、DNS 学习、DNS 劫持或 HTTP 替换。' };
     }
+
+    const httpErr = validateHttpRules(httpRules);
+    if (httpErr) return { ok: false, message: httpErr };
+    const hijackErr = validateHijack(dnsHijack);
+    if (hijackErr) return { ok: false, message: hijackErr };
+
     const resolved = [];
     for (const r of rules) {
+      if (!r) continue;
       const ips = await resolveRuleIps(r);
       resolved.push({
+        id: r.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         direction: r.direction || 'out',
         proto: r.proto || 'any',
         port: r.port || null,
@@ -558,13 +655,36 @@ ipcMain.handle('wd:start', async (_e, rules) => {
         ips
       });
     }
-    if (!wdBlocker) wdBlocker = new WdBlocker();
-    const res = wdBlocker.start(resolved);
+
+    const dns = { learn: dnsLearn, blockDomains, hijack: dnsHijack };
+    const client = ensureWdClient();
+    const res = await client.start({
+      rules: resolved,
+      dns,
+      http: httpRules.filter((h) => h && h.enabled !== false),
+      dllDir: resolveWdDir()
+    });
+    client.lastFilter = res.filter || '';
+
+    // 持久化用户配置（不含解析后的 IP，域名每次启动重新解析；DNS 学习缓存不入库）。
     settings.wdRules = rules;
-    if (store) store.set({ wdRules: rules });
-    bootLog(`WinDivert 阻断已启动（${resolved.length} 条规则）: ${res.filter}`);
+    settings.wdDnsLearn = dnsLearn;
+    settings.wdBlockDomains = blockDomains;
+    settings.wdDnsHijack = dnsHijack;
+    settings.wdHttpRules = httpRules;
+    if (store) {
+      store.set({
+        wdRules: rules,
+        wdDnsLearn,
+        wdBlockDomains: blockDomains,
+        wdDnsHijack,
+        wdHttpRules: httpRules
+      });
+    }
+
+    bootLog(`WinDivert 数据面已启动: ${res.filter || '(idle)'}`);
     if (win && !win.isDestroyed()) {
-      win.webContents.send('wd:log', `网卡阻断已生效：${res.filter}`);
+      win.webContents.send('wd:log', res.running ? `网卡引擎已生效：${res.filter}` : '配置已保存，但当前没有需要拦截的流量。');
     }
     return { ok: true, ...res, status: wdStatus() };
   } catch (e) {
@@ -573,15 +693,25 @@ ipcMain.handle('wd:start', async (_e, rules) => {
   }
 });
 
-ipcMain.handle('wd:stop', () => {
+ipcMain.handle('wd:stop', async () => {
   try {
-    if (wdBlocker) wdBlocker.stop();
-    bootLog('WinDivert 阻断已停止，过滤器已移除');
-    if (win && !win.isDestroyed()) win.webContents.send('wd:log', '网卡阻断已停止，相关流量恢复正常。');
+    if (wdClient) await wdClient.stop();
+    wdStats = null;
+    bootLog('WinDivert 数据面已停止，过滤器已移除');
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('wd:stats', null);
+      win.webContents.send('wd:log', '网卡引擎已停止，相关流量恢复正常。');
+    }
     return { ok: true, status: wdStatus() };
   } catch (e) {
     return { ok: false, message: e.message };
   }
+});
+
+ipcMain.handle('wd:clear-dns', () => {
+  wdDnsMap.clear();
+  if (win && !win.isDestroyed()) win.webContents.send('wd:dns', []);
+  return { ok: true };
 });
 
 // 以管理员身份重启整个应用（会先正常还原系统代理与抓包句柄）。

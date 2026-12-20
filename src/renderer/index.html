@@ -352,39 +352,85 @@
           <span class="hint" id="wdFilterPreview"></span>
         </div>
 
-        <div class="wd-add-row">
-          <select id="wdDirection" class="select-sm" title="方向">
-            <option value="out">出站（本机→目标）</option>
-            <option value="in">入站（外部→本机）</option>
-            <option value="both">双向</option>
-          </select>
-          <select id="wdProto" class="select-sm" title="协议">
-            <option value="tcp">TCP</option>
-            <option value="udp">UDP</option>
-            <option value="icmp">ICMP</option>
-            <option value="any">任意</option>
-          </select>
-          <input id="wdHost" class="input-sm wd-host" type="text"
-            placeholder="目标 IP 或域名（可留空，但需填端口）">
-          <input id="wdPort" class="input-sm wd-port" type="number" min="1" max="65535"
-            placeholder="端口">
-          <button id="btnWdAdd" class="btn primary sm">添加规则</button>
-        </div>
-        <div class="hint">每条规则至少填写“地址”或“端口”，避免误断全部网络；域名按当前解析到的 IPv4 生效。</div>
+        <div class="wd-stats" id="wdStats"></div>
 
-        <div class="wd-rule-list" id="wdRuleList"></div>
+        <div class="wd-section">
+          <div class="wd-section-title">IP / 端口阻断</div>
+          <div class="wd-add-row">
+            <select id="wdDirection" class="select-sm" title="方向">
+              <option value="out">出站（本机→目标）</option>
+              <option value="in">入站（外部→本机）</option>
+              <option value="both">双向</option>
+            </select>
+            <select id="wdProto" class="select-sm" title="协议">
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+              <option value="icmp">ICMP</option>
+              <option value="any">任意</option>
+            </select>
+            <input id="wdHost" class="input-sm wd-host" type="text"
+              placeholder="目标 IP 或域名（可留空，但需填端口）">
+            <input id="wdPort" class="input-sm wd-port" type="number" min="1" max="65535"
+              placeholder="端口">
+            <button id="btnWdAdd" class="btn primary sm">添加</button>
+          </div>
+          <div class="hint">每条规则至少填写“地址”或“端口”，避免误断全部网络；域名在启动时解析为 IPv4。</div>
+          <div class="wd-rule-list" id="wdRuleList"></div>
+        </div>
+
+        <div class="wd-section">
+          <div class="wd-section-title">DNS：实时学习 / 域名阻断 / 劫持</div>
+          <label class="wd-check">
+            <input type="checkbox" id="wdDnsLearn">
+            <span>实时学习域名解析到的 IP（DNS 报文经引擎回注，仅记录不改动）</span>
+          </label>
+
+          <div class="wd-add-row">
+            <input id="wdBlockDomain" class="input-sm" type="text"
+              placeholder="阻断域名，如 ads.example.com（自动包含子域）">
+            <button id="btnWdBlockAdd" class="btn sm">加入域名阻断</button>
+          </div>
+          <div class="wd-chip-list" id="wdBlockList"></div>
+
+          <div class="wd-add-row">
+            <input id="wdHijackDomain" class="input-sm" type="text" placeholder="劫持域名，如 www.example.com">
+            <input id="wdHijackIp" class="input-sm wd-port" type="text" placeholder="指向 IP，如 127.0.0.1">
+            <button id="btnWdHijackAdd" class="btn sm">添加 DNS 劫持</button>
+          </div>
+          <div class="wd-chip-list" id="wdHijackList"></div>
+
+          <div class="wd-learn-head">
+            <span class="hint">已学习域名（域名 → A 记录）</span>
+            <button id="btnWdClearDns" class="mini-btn">清空</button>
+          </div>
+          <div class="wd-dns-list" id="wdDnsList"></div>
+        </div>
+
+        <div class="wd-section">
+          <div class="wd-section-title">明文 HTTP 等长替换（网卡层）</div>
+          <div class="wd-add-row wd-http-row">
+            <input id="wdHttpName" class="input-sm wd-http-name" type="text" placeholder="备注名">
+            <input id="wdHttpPort" class="input-sm wd-port" type="number" min="1" max="65535" value="80" title="端口">
+            <input id="wdHttpFind" class="input-sm" type="text" placeholder="查找文本（需等长）">
+            <input id="wdHttpReplace" class="input-sm" type="text" placeholder="替换为（等长）">
+            <button id="btnWdHttpAdd" class="btn sm">添加</button>
+          </div>
+          <div class="hint">仅支持同一数据包内、UTF-8 字节完全等长的替换（如路径 <code>/aaa</code>→<code>/bbb</code>），
+            自动重算 TCP 校验和；变长修改、跨包内容与 HTTPS 请使用 HTTP 断点改包。</div>
+          <div class="wd-chip-list" id="wdHttpList"></div>
+        </div>
 
         <div class="wd-actions">
           <button id="btnWdElevate" class="btn warn" hidden>以管理员身份重启并启用</button>
-          <button id="btnWdStart" class="btn danger">开始阻断</button>
+          <button id="btnWdStart" class="btn danger">启动网卡引擎</button>
           <button id="btnWdStop" class="btn ghost" hidden>停止并恢复网络</button>
           <span class="hint" id="wdMsg"></span>
         </div>
 
         <p class="note">
-          说明：命中规则的数据包由 WinDivert 内核过滤器直接丢弃；停止、关闭本程序或进程异常退出时，
-          过滤器都会立即移除并恢复网络。网卡层看到的 HTTPS 仍是密文，按域名/路径修改 HTTPS 请使用上方 HTTP 断点。
-          本功能不替代 Npcap 被动抓包，二者可同时运行。
+          说明：命中阻断规则的包由 WinDivert 丢弃；DNS 劫持/HTTP 替换在用户态改写并校验后回注，其余流量原样放行。
+          停止、关闭程序或引擎进程异常退出时，驱动句柄与过滤器立即由系统回收。网卡层看到的 HTTPS 仍是密文，
+          按域名/路径/请求体修改 HTTPS 请使用 HTTP 断点。本功能不替代 Npcap 被动抓包，可同时运行。
         </p>
       </div>
     </div>

@@ -42,11 +42,12 @@ contextBridge.exposeInMainWorld('api', {
   snifferDetail: (id) => ipcRenderer.invoke('sniffer:detail', id),
   snifferClear: () => ipcRenderer.invoke('sniffer:clear'),
 
-  // WinDivert 网卡层阻断
+  // WinDivert 网卡数据面（阻断 / DNS 学习与劫持 / HTTP 等长替换）
   wdStatus: () => ipcRenderer.invoke('wd:status'),
   wdResolve: (host) => ipcRenderer.invoke('wd:resolve', host),
-  wdStart: (rules) => ipcRenderer.invoke('wd:start', rules),
+  wdStart: (config) => ipcRenderer.invoke('wd:start', config),
   wdStop: () => ipcRenderer.invoke('wd:stop'),
+  wdClearDns: () => ipcRenderer.invoke('wd:clear-dns'),
   wdElevate: () => ipcRenderer.invoke('wd:elevate'),
 
   // 剪贴板
@@ -60,5 +61,8 @@ contextBridge.exposeInMainWorld('api', {
   onSnifferPacket: (cb) => ipcRenderer.on('sniffer:packet', (_e, p) => cb(p)),
   onSnifferPackets: (cb) => ipcRenderer.on('sniffer:packets', (_e, arr) => cb(arr)),
   onSnifferLog: (cb) => ipcRenderer.on('sniffer:log', (_e, t) => cb(t)),
-  onWdLog: (cb) => ipcRenderer.on('wd:log', (_e, t) => cb(t))
+  onWdLog: (cb) => ipcRenderer.on('wd:log', (_e, t) => cb(t)),
+  onWdStats: (cb) => ipcRenderer.on('wd:stats', (_e, s) => cb(s)),
+  onWdDns: (cb) => ipcRenderer.on('wd:dns', (_e, items) => cb(items)),
+  onWdCrashed: (cb) => ipcRenderer.on('wd:crashed', (_e, info) => cb(info))
 });

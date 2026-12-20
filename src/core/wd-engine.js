@@ -204,8 +204,180 @@ class WdBlocker {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 数据面（v0.6.0）：可收包 / 改包 / 回注的普通 NETWORK 句柄
+// ---------------------------------------------------------------------------
+
+const ADDR_SIZE = 80; // sizeof(WINDIVERT_ADDRESS)，2.2.x x64
+const BIT_OUTBOUND = 0x00020000;   // flags 偏移 8 处的 Outbound 位（bit17）
+const BIT_IP_CKSUM = 0x00200000;   // bit21
+const BIT_TCP_CKSUM = 0x00400000;  // bit22
+const BIT_UDP_CKSUM = 0x00800000;  // bit23
+
+function isOutboundAddr(addr) {
+  try {
+    return (addr.readUInt32LE(8) & BIT_OUTBOUND) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/** 手动重算校验和后，把对应“校验和有效”位置位，避免网卡/驱动重复卸载计算。 */
+function markChecksumsValid(addr, proto) {
+  let f = addr.readUInt32LE(8);
+  f |= BIT_IP_CKSUM;
+  if (proto === 'tcp') f |= BIT_TCP_CKSUM;
+  else if (proto === 'udp') f |= BIT_UDP_CKSUM;
+  addr.writeUInt32LE(f >>> 0, 8);
+}
+
+/**
+ * 组合数据面统一过滤器：阻断规则 OR DNS53（学习/劫持/域名阻断）OR 明文 HTTP 端口。
+ * 返回空串表示没有任何需要捕获的流量。
+ * @param {{rules?:Array,dns?:object,http?:Array}} cfg
+ */
+function buildCaptureFilter(cfg) {
+  cfg = cfg || {};
+  const parts = [];
+  for (const r of Array.isArray(cfg.rules) ? cfg.rules : []) {
+    try {
+      parts.push(ruleExpression(r));
+    } catch { /* 非法规则忽略，start 前应已校验 */ }
+  }
+  const dns = cfg.dns || {};
+  const dnsWanted = dns.learn
+    || (Array.isArray(dns.blockDomains) && dns.blockDomains.length)
+    || (Array.isArray(dns.hijack) && dns.hijack.length);
+  if (dnsWanted) {
+    parts.push('(udp and (udp.SrcPort == 53 or udp.DstPort == 53))');
+  }
+  const ports = new Set();
+  for (const h of Array.isArray(cfg.http) ? cfg.http : []) {
+    const p = Number(h && h.port) || 80;
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) ports.add(p);
+  }
+  for (const p of ports) {
+    parts.push(`(outbound and tcp and tcp.DstPort == ${p})`);
+  }
+  const filter = parts.join(' or ');
+  if (filter.length > 20000) throw new Error('规则过多，过滤器超长');
+  return filter;
+}
+
+/**
+ * 用户态精确判定一个已入队的包是否命中阻断规则（与 ruleExpression 语义一致）。
+ * 端口统一按 DstPort：出站=远端目标端口，入站=本机服务端口。
+ */
+function ruleHitsPacket(info, outbound, r) {
+  if (!info) return false;
+  const proto = String(r.proto || 'any').toLowerCase();
+  if (proto === 'tcp' && info.proto !== 'tcp') return false;
+  if (proto === 'udp' && info.proto !== 'udp') return false;
+  if (proto === 'icmp' && info.proto !== 1 && info.proto !== 'icmp') return false;
+
+  const dir = r.direction === 'in' ? 'in' : r.direction === 'both' ? 'both' : 'out';
+  if (dir === 'out' && !outbound) return false;
+  if (dir === 'in' && outbound) return false;
+
+  const port = r.port === '' || r.port == null ? null : Number(r.port);
+  const ips = Array.isArray(r.ips) ? r.ips.filter(isValidIpv4) : [];
+  const peerIp = outbound ? info.dstIp : info.srcIp;
+
+  if (port == null && !ips.length) return false; // 拒绝过宽规则
+  if (port != null && info.dstPort !== port) return false;
+  if (ips.length && !ips.includes(peerIp)) return false;
+  return true;
+}
+
+/** 可收包 / 回注 / 改包的 WinDivert NETWORK 句柄（在独立子进程中高频调用）。 */
+class WdQueue {
+  constructor(dllDir) {
+    this.dllDir = dllDir || resolveWdDir();
+    this.handle = null;
+    this.filter = '';
+    this._api = null;
+  }
+
+  available() {
+    return fs.existsSync(path.join(this.dllDir, 'WinDivert.dll'))
+      && fs.existsSync(path.join(this.dllDir, 'WinDivert64.sys'));
+  }
+
+  _load() {
+    if (this._api) return this._api;
+    const dll = koffi.load(path.join(this.dllDir, 'WinDivert.dll'));
+    const kernel32 = koffi.load('kernel32.dll');
+    this._api = {
+      Open: dll.func('intptr_t WinDivertOpen(const char *filter, int layer, int16 priority, uint64 flags)'),
+      Close: dll.func('int WinDivertClose(intptr_t handle)'),
+      Recv: dll.func('int WinDivertRecv(intptr_t handle, uint8_t *pPacket, uint packetLen, uint *pRecvLen, uint8_t *pAddr)'),
+      Send: dll.func('int WinDivertSend(intptr_t handle, uint8_t *pPacket, uint packetLen, uint *pSendLen, const uint8_t *pAddr)'),
+      GetLastError: kernel32.func('uint32 GetLastError(void)')
+    };
+    return this._api;
+  }
+
+  open(filter, priority = 0) {
+    if (this.handle != null) this.close();
+    if (!this.available()) {
+      const e = new Error(explainError(2)); e.win32Code = 2; throw e;
+    }
+    if (!filter || !filter.trim()) throw new Error('过滤器为空，无需开启数据面');
+    const api = this._load();
+    const h = api.Open(Buffer.from(filter + '\0', 'ascii'), LAYER_NETWORK, priority, 0n);
+    const code = api.GetLastError();
+    if (Number(h) === INVALID || h === 0 || h === -1n) {
+      const err = new Error(explainError(code));
+      err.win32Code = code;
+      throw err;
+    }
+    this.handle = h;
+    this.filter = filter;
+  }
+
+  /** 阻塞接收一个包；pkt/addr 由调用方复用。返回实际包长。 */
+  recv(pkt, addr) {
+    const lenBuf = Buffer.alloc(4);
+    const ok = this._api.Recv(this.handle, pkt, pkt.length, lenBuf, addr);
+    if (!ok) {
+      const code = this._api.GetLastError();
+      const e = new Error(`WinDivertRecv 失败（错误码 ${code}）`);
+      e.win32Code = code;
+      e.closed = (code === 995 || code === 6); // ERROR_OPERATION_ABORTED / ERROR_INVALID_HANDLE
+      throw e;
+    }
+    return lenBuf.readUInt32LE(0);
+  }
+
+  /** 回注（可能已修改的）包，addr 必须原样传回。 */
+  send(pkt, len, addr) {
+    const sentBuf = Buffer.alloc(4);
+    const ok = this._api.Send(this.handle, pkt, len, sentBuf, addr);
+    if (!ok) {
+      const code = this._api.GetLastError();
+      const e = new Error(`WinDivertSend 失败（错误码 ${code}）`);
+      e.win32Code = code;
+      throw e;
+    }
+    return sentBuf.readUInt32LE(0);
+  }
+
+  close() {
+    if (this.handle == null) return;
+    try { this._api && this._api.Close(this.handle); } catch { /* 进程退出由 OS 回收 */ }
+    this.handle = null;
+    this.filter = '';
+  }
+}
+
 module.exports = {
   WdBlocker,
+  WdQueue,
+  ADDR_SIZE,
+  isOutboundAddr,
+  markChecksumsValid,
+  buildCaptureFilter,
+  ruleHitsPacket,
   resolveWdDir,
   buildFilter,
   ruleExpression,

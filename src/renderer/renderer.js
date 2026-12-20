@@ -1094,7 +1094,19 @@ window.api.onLog((t) => setLog(t));
 
 // ------------------------------------------------------------ 启动
 // ------------------------------------------------- WinDivert 网卡阻断
-const wdState = { rules: [], running: false, elevated: false, available: true, filter: '' };
+const wdState = {
+  rules: [],
+  running: false,
+  elevated: false,
+  available: true,
+  filter: '',
+  stats: null,
+  dns: [],
+  dnsLearn: false,
+  blockDomains: [],
+  dnsHijack: [],
+  httpRules: []
+};
 
 function wdRuleLabel(r) {
   const dir = r.direction === 'in' ? '入站' : r.direction === 'both' ? '双向' : '出站';
@@ -1102,6 +1114,18 @@ function wdRuleLabel(r) {
   const target = r.host || '*';
   const port = r.port ? `:${r.port}` : '';
   return `${dir} · ${proto} · ${target}${port}`;
+}
+
+function normalizeDomain(s) {
+  return String(s || '').trim().toLowerCase()
+    .replace(/^[a-z]+:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/:\d+$/, '')
+    .replace(/^\.+|\.+$/g, '');
+}
+
+function utf8Bytes(s) {
+  try { return new TextEncoder().encode(String(s)).length; } catch { return String(s).length; }
 }
 
 function renderWdRules() {
@@ -1118,6 +1142,73 @@ function renderWdRules() {
     </div>`).join('');
 }
 
+function renderWdBlockDomains() {
+  const box = $('wdBlockList');
+  if (!box) return;
+  box.innerHTML = wdState.blockDomains.length
+    ? wdState.blockDomains.map((d, i) => `
+      <span class="wd-chip">${escapeHtml(d)}<button class="wd-chip-x" data-block-del="${i}" title="删除">×</button></span>`).join('')
+    : '<span class="hint">未配置域名阻断。</span>';
+}
+
+function renderWdHijack() {
+  const box = $('wdHijackList');
+  if (!box) return;
+  box.innerHTML = wdState.dnsHijack.length
+    ? wdState.dnsHijack.map((h, i) => `
+      <span class="wd-chip">${escapeHtml(h.domain)} → ${escapeHtml(h.ip)}
+        <button class="wd-chip-x" data-hijack-del="${i}" title="删除">×</button></span>`).join('')
+    : '<span class="hint">未配置 DNS 劫持（hosts 式指向）。</span>';
+}
+
+function renderWdHttp() {
+  const box = $('wdHttpList');
+  if (!box) return;
+  if (!wdState.httpRules.length) {
+    box.innerHTML = '<span class="hint">未配置 HTTP 等长替换。</span>';
+    return;
+  }
+  box.innerHTML = wdState.httpRules.map((h, i) => `
+    <span class="wd-chip ${h.enabled === false ? 'off' : ''}">
+      ${escapeHtml(h.name || `:${h.port || 80}`)}
+      <code>${escapeHtml(h.find)}</code>→<code>${escapeHtml(h.replace)}</code>
+      <button class="wd-chip-x" data-http-del="${i}" title="删除">×</button>
+    </span>`).join('');
+}
+
+function renderWdDns() {
+  const box = $('wdDnsList');
+  if (!box) return;
+  if (!wdState.dns.length) {
+    box.innerHTML = '<span class="hint">暂无学习记录。开启“实时学习”并产生 DNS 访问后显示。</span>';
+    return;
+  }
+  const shown = wdState.dns.slice(0, 200);
+  box.innerHTML = shown.map((d) => `
+    <div class="wd-dns-row">
+      <span class="wd-dns-name">${escapeHtml(d.domain)}</span>
+      <span class="wd-dns-ips">${(d.ips || []).map((ip) => `<code>${escapeHtml(ip)}</code>`).join(' ')}</span>
+    </div>`).join('')
+    + (wdState.dns.length > shown.length ? `<div class="hint">仅显示前 ${shown.length} 条，共 ${wdState.dns.length} 个域名。</div>` : '');
+}
+
+function renderWdStats() {
+  const box = $('wdStats');
+  if (!box) return;
+  const s = wdState.stats;
+  if (!wdState.running || !s) { box.innerHTML = ''; return; }
+  const items = [
+    ['接收', s.recv || 0],
+    ['回注', s.reinject || 0],
+    ['丢弃', s.dropped || 0],
+    ['DNS 阻断', s.dnsBlocked || 0],
+    ['DNS 劫持', s.dnsHijacked || 0],
+    ['DNS 学习', s.dnsLearned || 0],
+    ['HTTP 替换', s.httpReplaced || 0]
+  ];
+  box.innerHTML = items.map(([k, v]) => `<span class="wd-stat"><b>${v}</b>${k}</span>`).join('');
+}
+
 function renderWd() {
   const admin = $('wdAdminPill');
   const run = $('wdRunPill');
@@ -1126,7 +1217,7 @@ function renderWd() {
     admin.className = `pill ${wdState.elevated ? 'ok' : 'warn'}`;
   }
   if (run) {
-    run.textContent = wdState.running ? '阻断运行中' : '未运行';
+    run.textContent = wdState.running ? '网卡引擎运行中' : '未运行';
     run.className = `pill ${wdState.running ? 'danger' : 'ok'}`;
   }
   const start = $('btnWdStart');
@@ -1136,8 +1227,15 @@ function renderWd() {
   if (stop) stop.hidden = !wdState.running;
   if (elev) elev.hidden = wdState.elevated || wdState.running;
   const fp = $('wdFilterPreview');
-  if (fp) fp.textContent = wdState.running && wdState.filter ? `内核过滤器：${wdState.filter}` : '';
+  if (fp) fp.textContent = wdState.running && wdState.filter ? `过滤器：${wdState.filter}` : '';
+  const learn = $('wdDnsLearn');
+  if (learn && document.activeElement !== learn) learn.checked = !!wdState.dnsLearn;
   renderWdRules();
+  renderWdBlockDomains();
+  renderWdHijack();
+  renderWdHttp();
+  renderWdDns();
+  renderWdStats();
 }
 
 async function refreshWd() {
@@ -1147,6 +1245,12 @@ async function refreshWd() {
     wdState.available = s.available !== false;
     wdState.running = !!s.running;
     wdState.filter = s.filter || '';
+    wdState.stats = s.stats || null;
+    wdState.dns = Array.isArray(s.dns) ? s.dns : [];
+    wdState.dnsLearn = !!s.dnsLearn;
+    wdState.blockDomains = Array.isArray(s.blockDomains) ? s.blockDomains : [];
+    wdState.dnsHijack = Array.isArray(s.dnsHijack) ? s.dnsHijack : [];
+    wdState.httpRules = Array.isArray(s.httpRules) ? s.httpRules : [];
     if (!wdState.rules.length && Array.isArray(s.savedRules)) wdState.rules = s.savedRules;
     renderWd();
     if (!wdState.available) setWdMsg('未找到 WinDivert 运行文件，请重新安装最新版安装包。');
@@ -1170,6 +1274,7 @@ $('btnWd').addEventListener('click', openWdModal);
 $('btnWdClose').addEventListener('click', () => { $('wdModal').hidden = true; });
 $('wdModal').addEventListener('click', (e) => { if (e.target === $('wdModal')) $('wdModal').hidden = true; });
 
+// ---- IP/端口阻断规则 ----
 $('btnWdAdd').addEventListener('click', () => {
   const host = $('wdHost').value.trim();
   const portRaw = $('wdPort').value.trim();
@@ -1178,7 +1283,7 @@ $('btnWdAdd').addEventListener('click', () => {
   if (port != null && (!Number.isInteger(port) || port < 1 || port > 65535)) { setWdMsg('端口需为 1–65535 的整数。'); return; }
   const proto = $('wdProto').value;
   if (port != null && proto !== 'tcp' && proto !== 'udp') { setWdMsg('按端口阻断时协议请选择 TCP 或 UDP。'); return; }
-  wdState.rules.push({ direction: $('wdDirection').value, proto, host, port });
+  wdState.rules.push({ id: `r${Date.now()}${Math.floor(Math.random() * 1e3)}`, direction: $('wdDirection').value, proto, host, port });
   $('wdHost').value = '';
   $('wdPort').value = '';
   setWdMsg('');
@@ -1192,14 +1297,126 @@ $('wdRuleList').addEventListener('click', (e) => {
   renderWdRules();
 });
 
+// ---- DNS 域名阻断 ----
+function addBlockDomain() {
+  const d = normalizeDomain($('wdBlockDomain').value);
+  if (!d || !d.includes('.')) { setWdMsg('请输入合法域名，如 ads.example.com。'); return; }
+  if (wdState.blockDomains.includes(d)) { setWdMsg('该域名已在阻断列表。'); return; }
+  wdState.blockDomains.push(d);
+  $('wdBlockDomain').value = '';
+  setWdMsg('');
+  renderWdBlockDomains();
+}
+$('btnWdBlockAdd').addEventListener('click', addBlockDomain);
+$('wdBlockList').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-block-del]');
+  if (!b) return;
+  wdState.blockDomains.splice(Number(b.dataset.blockDel), 1);
+  renderWdBlockDomains();
+});
+
+// ---- DNS 劫持 ----
+function addHijack() {
+  const domain = normalizeDomain($('wdHijackDomain').value);
+  const ip = $('wdHijackIp').value.trim();
+  if (!domain || !domain.includes('.')) { setWdMsg('请输入合法的劫持域名。'); return; }
+  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip) || ip.split('.').some((n) => +n > 255)) {
+    setWdMsg('请输入合法的 IPv4 地址。'); return;
+  }
+  wdState.dnsHijack = wdState.dnsHijack.filter((h) => h.domain !== domain);
+  wdState.dnsHijack.push({ domain, ip });
+  $('wdHijackDomain').value = '';
+  $('wdHijackIp').value = '';
+  setWdMsg('');
+  renderWdHijack();
+}
+$('btnWdHijackAdd').addEventListener('click', addHijack);
+$('wdHijackList').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-hijack-del]');
+  if (!b) return;
+  wdState.dnsHijack.splice(Number(b.dataset.hijackDel), 1);
+  renderWdHijack();
+});
+
+// ---- HTTP 等长替换 ----
+function addHttpRule() {
+  const name = $('wdHttpName').value.trim();
+  const port = Number($('wdHttpPort').value) || 80;
+  const find = $('wdHttpFind').value;
+  const replace = $('wdHttpReplace').value;
+  if (!find) { setWdMsg('HTTP 替换的“查找文本”不能为空。'); return; }
+  if (utf8Bytes(find) !== utf8Bytes(replace)) {
+    setWdMsg(`查找与替换必须 UTF-8 字节等长（当前 ${utf8Bytes(find)} / ${utf8Bytes(replace)} 字节）。变长修改请用 HTTP 断点。`);
+    return;
+  }
+  wdState.httpRules.push({
+    id: `h${Date.now()}${Math.floor(Math.random() * 1e3)}`,
+    name: name || `:${port}`, port, find, replace, enabled: true
+  });
+  $('wdHttpName').value = '';
+  $('wdHttpFind').value = '';
+  $('wdHttpReplace').value = '';
+  setWdMsg('');
+  renderWdHttp();
+}
+$('btnWdHttpAdd').addEventListener('click', addHttpRule);
+$('wdHttpList').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-http-del]');
+  if (!b) return;
+  wdState.httpRules.splice(Number(b.dataset.httpDel), 1);
+  renderWdHttp();
+});
+
+$('btnWdClearDns').addEventListener('click', async () => {
+  wdState.dns = [];
+  renderWdDns();
+  try { await window.api.wdClearDns(); } catch { /* ignore */ }
+});
+
+$('wdDnsLearn').addEventListener('change', (e) => { wdState.dnsLearn = e.target.checked; });
+
+// 回车快捷添加
+[['wdBlockDomain', addBlockDomain], ['wdHijackIp', addHijack], ['wdHttpReplace', addHttpRule]].forEach(([id, fn]) => {
+  const el = $(id);
+  if (el) el.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') fn(); });
+});
+
+function wdHasAnyCapability() {
+  return wdState.rules.length
+    || wdState.blockDomains.length
+    || wdState.dnsHijack.length
+    || wdState.httpRules.length
+    || wdState.dnsLearn;
+}
+
 $('btnWdStart').addEventListener('click', async () => {
-  if (!wdState.rules.length) { setWdMsg('请先添加至少一条规则。'); return; }
-  setWdMsg('正在加载驱动并下发规则…');
-  const r = await window.api.wdStart(wdState.rules);
+  if (!wdHasAnyCapability()) {
+    setWdMsg('请至少启用一项：IP/端口阻断、域名阻断、DNS 学习、DNS 劫持或 HTTP 替换。');
+    return;
+  }
+  for (const h of wdState.httpRules) {
+    if (h.enabled !== false && utf8Bytes(h.find) !== utf8Bytes(h.replace)) {
+      setWdMsg(`HTTP 规则“${h.name}”查找/替换不等长，请删除或修正。`);
+      return;
+    }
+  }
+  setWdMsg('正在加载驱动并启动网卡引擎…');
+  const payload = {
+    rules: wdState.rules,
+    dnsLearn: wdState.dnsLearn,
+    blockDomains: wdState.blockDomains,
+    dnsHijack: wdState.dnsHijack,
+    httpRules: wdState.httpRules
+  };
+  const r = await window.api.wdStart(payload);
   if (r && r.ok) {
-    wdState.running = true;
+    wdState.running = !!r.running;
     wdState.filter = r.filter || '';
-    setWdMsg('阻断已生效。可随时点“停止并恢复网络”。');
+    if (r.status) {
+      wdState.dns = r.status.dns || wdState.dns;
+      wdState.stats = r.status.stats || null;
+    }
+    setWdMsg(r.running ? '网卡引擎已生效，可随时停止恢复网络。' : '配置已保存（当前无匹配流量）。');
   } else if (r && r.code === 'elevation') {
     wdState.elevated = false;
     setWdMsg(r.message || '需要管理员权限。');
@@ -1213,6 +1430,7 @@ $('btnWdStop').addEventListener('click', async () => {
   const r = await window.api.wdStop();
   wdState.running = false;
   wdState.filter = '';
+  wdState.stats = null;
   setWdMsg(r && r.ok ? '已停止，网络恢复。' : `停止异常：${(r && r.message) || ''}`);
   renderWd();
 });
@@ -1222,7 +1440,15 @@ $('btnWdElevate').addEventListener('click', async () => {
   try { await window.api.wdElevate(); } catch { /* 应用即将退出 */ }
 });
 
-if (window.api.onWdLog) window.api.onWdLog((t) => setLog(t));
+if (window.api.onWdLog) window.api.onWdLog((t) => { setLog(t); setWdMsg(t); });
+if (window.api.onWdStats) window.api.onWdStats((s) => { wdState.stats = s; renderWdStats(); });
+if (window.api.onWdDns) window.api.onWdDns((items) => { wdState.dns = items || []; renderWdDns(); });
+if (window.api.onWdCrashed) window.api.onWdCrashed(() => {
+  wdState.running = false;
+  wdState.stats = null;
+  setWdMsg('网卡引擎进程已退出，过滤器已由系统回收，网络不受残留影响。可重新启动。');
+  renderWd();
+});
 
 (async function init() {
   try {
@@ -1263,11 +1489,8 @@ if (window.api.onWdLog) window.api.onWdLog((t) => setLog(t));
     flushPackets();
 
     if (info.wd) {
-      wdState.elevated = !!info.wd.elevated;
-      wdState.available = info.wd.available !== false;
-      wdState.running = !!info.wd.running;
-      wdState.filter = info.wd.filter || '';
-      if (Array.isArray(info.wd.savedRules)) wdState.rules = info.wd.savedRules;
+      // 统一走 refreshWd，确保 DNS/HTTP/计数等 v0.6.0 字段一并同步。
+      refreshWd().catch(() => {});
     }
     if (info.proxyRecovery && info.proxyRecovery.recovered) {
       setLog('检测到上次程序异常退出后系统代理未还原，已自动恢复你原来的代理设置。');
