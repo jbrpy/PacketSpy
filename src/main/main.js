@@ -4,7 +4,7 @@
  * 统一抓包工作区：MITM 代理（HTTP/HTTPS 解密）+ Npcap/dumpcap 网卡采集。
  * 证书采用系统导入向导；设置持久化；域名关联断点。
  */
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, systemPreferences } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const dns = require('dns').promises;
@@ -17,6 +17,9 @@ const { SnifferClient } = require('../core/sniffer-client');
 const { WdQueue, resolveWdDir, isElevatedSync } = require('../core/wd-engine');
 const { WdClient } = require('../core/wd-client');
 const { SettingsStore } = require('../core/settings-store');
+const appUpdater = require('../core/app-updater');
+const npcapManager = require('../core/npcap-manager');
+const { isNewer } = require('../core/version-utils');
 
 const dataDir = path.join(app.getPath('appData'), 'PacketSpy');
 const bootLogPath = path.join(dataDir, 'boot.log');
@@ -48,6 +51,12 @@ const DEFAULT_SETTINGS = {
   wdBlockDomains: [],
   wdDnsHijack: [],
   wdHttpRules: [],
+  // v0.7.0 窗口形态
+  alwaysOnTop: false,
+  compactMode: false,
+  // v0.8.0 更新提醒：用户选择“跳过此版本”的版本号
+  updateSkipVersion: '',
+  npcapSkipVersion: '',
   appearance: {
     theme: 'dark',
     accent: 'blue',
@@ -163,12 +172,17 @@ function queuePacketBatch(p) {
   }
 }
 
+// 进入小窗前保存的常规窗口边界，退出时还原。
+let savedNormalBounds = null;
+
 function createWindow() {
+  const compact = !!settings.compactMode;
   win = new BrowserWindow({
-    width: 1380,
-    height: 880,
-    minWidth: 1120,
-    minHeight: 680,
+    width: compact ? 720 : 1380,
+    height: compact ? 540 : 880,
+    minWidth: compact ? 560 : 1120,
+    minHeight: compact ? 420 : 680,
+    alwaysOnTop: !!settings.alwaysOnTop,
     title: '截流 PacketSpy',
     backgroundColor: '#0b0f16',
     autoHideMenuBar: true,
@@ -178,6 +192,10 @@ function createWindow() {
       nodeIntegration: false
     }
   });
+
+  if (compact) {
+    try { win.setAspectRatio(4 / 3); } catch { /* 旧系统忽略 */ }
+  }
 
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.webContents.on('did-finish-load', () => bootLog('渲染页加载完成'));
@@ -245,6 +263,14 @@ app.whenReady().then(() => {
     });
 
     createWindow();
+
+    // 系统强调色变化时推送给渲染层（用户切换 Windows 主题色后实时跟随）。
+    try {
+      systemPreferences.on('accent-color-changed', (_e, color) => {
+        if (win && !win.isDestroyed()) win.webContents.send('system:accent-changed', color);
+      });
+    } catch (e) { bootLog(`系统强调色监听不可用: ${e.message}`); }
+
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -382,7 +408,70 @@ ipcMain.handle('settings:save', (_e, patch) => {
   if (patch && Object.prototype.hasOwnProperty.call(patch, 'dumpcapPath')) {
     setDumpcapPath(settings.dumpcapPath);
   }
+  // 置顶/小窗属于即时窗口状态，settings:save 也同步应用，避免设置页只落盘不生效。
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'alwaysOnTop') && win && !win.isDestroyed()) {
+    win.setAlwaysOnTop(!!settings.alwaysOnTop);
+  }
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'compactMode') && win && !win.isDestroyed()) {
+    applyCompactWindow(!!settings.compactMode);
+  }
   return { ...settings };
+});
+
+// ------------------------------------------------------------- 窗口形态
+
+function applyCompactWindow(on) {
+  if (!win || win.isDestroyed()) return;
+  if (on) {
+    if (win.isMaximized()) win.unmaximize();
+    try { savedNormalBounds = win.getBounds(); } catch { savedNormalBounds = null; }
+    win.setMinimumSize(560, 420);
+    // 锁定 4:3 横版（水平 720 × 竖直 540），随后设置恰好满足比例的尺寸。
+    try { win.setAspectRatio(4 / 3); } catch { /* 忽略 */ }
+    const b = win.getBounds();
+    // 保持左上角不跑偏，仅限制尺寸不超过当前工作区。
+    win.setSize(720, 540, true);
+    try {
+      const wa = require('electron').screen.getDisplayMatching(b).workArea;
+      const nb = win.getBounds();
+      let x = nb.x, y = nb.y;
+      if (x + nb.width > wa.x + wa.width) x = wa.x + wa.width - nb.width - 12;
+      if (y + nb.height > wa.y + wa.height) y = wa.y + wa.height - nb.height - 12;
+      win.setPosition(Math.max(wa.x + 8, x), Math.max(wa.y + 8, y), true);
+    } catch { /* 忽略屏幕边界修正 */ }
+  } else {
+    // 必须先解除比例锁定，再恢复常规窗口尺寸。
+    try { win.setAspectRatio(0); } catch { /* 忽略 */ }
+    win.setMinimumSize(1120, 680);
+    if (savedNormalBounds && savedNormalBounds.width >= 1120 && savedNormalBounds.height >= 680) {
+      win.setBounds(savedNormalBounds, true);
+    } else {
+      win.setSize(1380, 880, true);
+      win.center();
+    }
+    savedNormalBounds = null;
+  }
+}
+
+ipcMain.handle('win:setAlwaysOnTop', (_e, on) => {
+  const value = !!on;
+  settings.alwaysOnTop = value;
+  if (store) store.set({ alwaysOnTop: value });
+  if (win && !win.isDestroyed()) win.setAlwaysOnTop(value);
+  return { ok: true, alwaysOnTop: value };
+});
+
+ipcMain.handle('win:setCompact', (_e, on) => {
+  const value = !!on;
+  settings.compactMode = value;
+  if (store) store.set({ compactMode: value });
+  applyCompactWindow(value);
+  return { ok: true, compact: value };
+});
+
+// Windows 系统强调色（#RRGGBB），供“强调色跟随系统”使用。
+ipcMain.handle('system:accent', () => {
+  try { return systemPreferences.getAccentColor(); } catch { return null; }
 });
 
 // ------------------------------------------------------------- 证书
@@ -464,6 +553,13 @@ ipcMain.handle('proxy:restore', async () => {
 ipcMain.handle('proxy:systemStatus', () => systemProxy.status());
 ipcMain.handle('proxy:defaultBypass', () => defaultBypass());
 
+// 软暂停/恢复 HTTP(S) 读取：不停代理、不动系统代理，仅停止记录与新拦截。
+ipcMain.handle('capture:setHttpPaused', (_e, paused) => {
+  if (!proxy) return { ok: false, running: false, paused: false };
+  const p = proxy.setCapturePaused(!!paused);
+  return { ok: true, running: proxy.running, paused: p };
+});
+
 // ------------------------------------------------------------- 会话 / 拦截
 
 ipcMain.handle('sessions:list', () => proxy.listSessions());
@@ -515,6 +611,147 @@ ipcMain.handle('engine:pickDumpcap', async () => {
   settings.dumpcapPath = exe;
   if (store) store.set({ dumpcapPath: exe });
   return { ok: true, path: exe, engine: detectDriver() };
+});
+
+// ------------------------------------------------------------- Npcap 检测 / 下载 / 更新
+
+ipcMain.handle('npcap:check', async () => {
+  const eng = detectDriver();
+  let installed = { version: null, source: null };
+  try {
+    installed = await npcapManager.getInstalledVersion();
+  } catch (e) {
+    bootLog(`Npcap 版本检测失败: ${e.message}`);
+  }
+
+  let latest = { version: null, url: null, pageUrl: npcapManager.OFFICIAL_PAGE };
+  let reachable = false;
+  try {
+    latest = await npcapManager.getLatestInfo();
+    reachable = true;
+  } catch (e) {
+    bootLog(`Npcap 最新版本检测失败: ${e.message}`);
+  }
+
+  // 仅信任卸载注册表中的 Npcap 版本号做更新比较；文件版本可能是 libpcap 版本。
+  let updateAvailable = false;
+  if (installed.source === 'registry' && installed.version && latest.version) {
+    updateAvailable = isNewer(latest.version, installed.version);
+  }
+  const skipped = !!(latest.version && settings.npcapSkipVersion === latest.version);
+
+  return {
+    installed: !!eng.installed,
+    captureReady: !!eng.captureReady,
+    wpcapReady: !!eng.wpcapReady,
+    serviceInstalled: !!eng.serviceInstalled,
+    version: installed.version,
+    versionSource: installed.source,
+    latest: latest.version,
+    downloadUrl: latest.url,
+    pageUrl: latest.pageUrl,
+    reachable,
+    updateAvailable,
+    skipped
+  };
+});
+
+ipcMain.handle('npcap:download', async () => {
+  try {
+    const info = await npcapManager.getLatestInfo();
+    if (!info.url) {
+      return {
+        ok: false,
+        code: 'no-url',
+        message: '未能解析最新版直链，请打开 Npcap 官网手动下载图形安装器。',
+        pageUrl: info.pageUrl
+      };
+    }
+    const file = await npcapManager.downloadInstaller(info, app.getPath('temp'), (p) => {
+      if (win && !win.isDestroyed()) win.webContents.send('npcap:progress', p);
+    });
+    bootLog(`Npcap 安装包已下载: ${file}`);
+    return { ok: true, path: file, version: info.version };
+  } catch (e) {
+    bootLog(`Npcap 下载失败: ${e.message}`);
+    return { ok: false, message: e.message };
+  }
+});
+
+ipcMain.handle('npcap:launch', async (_e, filePath) => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return { ok: false, message: '安装包不存在，请重新下载。' };
+    // shell.openPath 走 ShellExecute，Npcap 安装器会自行弹出 UAC 与图形向导。
+    const err = await shell.openPath(filePath);
+    if (err) return { ok: false, message: err };
+    return { ok: true, message: '已启动 Npcap 图形安装向导，请在 UAC 与安装界面中完成安装，然后点“重新检测”。' };
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+});
+
+ipcMain.handle('npcap:openPage', () => {
+  shell.openExternal(npcapManager.OFFICIAL_PAGE);
+  return true;
+});
+
+ipcMain.handle('npcap:skipVersion', (_e, version) => {
+  settings.npcapSkipVersion = version || '';
+  if (store) store.set({ npcapSkipVersion: settings.npcapSkipVersion });
+  return true;
+});
+
+// ------------------------------------------------------------- 应用自更新
+
+ipcMain.handle('app:checkUpdate', async (_e, options) => {
+  const force = !!(options && options.force);
+  const info = await appUpdater.checkForUpdate(APP_VERSION);
+  if (info.hasUpdate && !force && settings.updateSkipVersion === info.latest) {
+    info.skipped = true;
+  }
+  return info;
+});
+
+ipcMain.handle('app:downloadUpdate', async (_e, info) => {
+  try {
+    const file = await appUpdater.downloadUpdate(info, app.getPath('temp'), (p) => {
+      if (win && !win.isDestroyed()) win.webContents.send('update:progress', p);
+    });
+    bootLog(`应用更新包已下载: ${file}`);
+    return { ok: true, path: file };
+  } catch (e) {
+    bootLog(`应用更新下载失败: ${e.message}`);
+    return { ok: false, message: e.message };
+  }
+});
+
+ipcMain.handle('app:installUpdate', async (_e, filePath) => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return { ok: false, message: '更新安装包不存在，请重新下载。' };
+    bootLog(`准备静默安装更新: ${filePath}`);
+    // 先还原系统代理 / 停止抓包子进程，再启动 NSIS 静默安装并退出，避免占用与断网残留。
+    await shutdown();
+    // 装回当前 exe 所在目录（打包后即安装根目录）；开发态不传 /D，交给安装器默认行为。
+    const installDir = app.isPackaged ? path.dirname(app.getPath('exe')) : '';
+    const pid = appUpdater.launchSilentInstaller(filePath, { installDir });
+    bootLog(`静默安装器已启动 pid=${pid} dir=${installDir || '(默认)'}，本进程即将退出`);
+    setTimeout(() => app.exit(0), 800);
+    return { ok: true };
+  } catch (e) {
+    bootLog(`启动更新安装失败: ${e.message}`);
+    return { ok: false, message: e.message };
+  }
+});
+
+ipcMain.handle('app:skipVersion', (_e, version) => {
+  settings.updateSkipVersion = version || '';
+  if (store) store.set({ updateSkipVersion: settings.updateSkipVersion });
+  return true;
+});
+
+ipcMain.handle('app:openReleasePage', (_e, url) => {
+  shell.openExternal(url || `https://github.com/${appUpdater.REPO_OWNER}/${appUpdater.REPO_NAME}/releases`);
+  return true;
 });
 
 // ------------------------------------------------------------- 网卡嗅探

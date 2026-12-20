@@ -38,32 +38,58 @@
       <!-- ============ 抓包页（单页融合） ============ -->
       <section class="page" id="pageCapture">
         <header class="topbar">
-          <button id="toggleCapture" class="cta start">
-            <span class="cta-ico">▶</span><span id="captureLabel">开始捕获</span>
-          </button>
-
-          <label class="field">端口
-            <input id="port" type="number" min="1024" max="65535" value="8888">
-          </label>
-
-          <label class="chk" title="启动时自动设置系统代理，停止时还原">
-            <input type="checkbox" id="autoProxy" checked> 系统代理
-          </label>
-          <label class="chk" title="开启后，符合过滤范围的请求会被挂起，等待修改/放行/丢弃">
-            <input type="checkbox" id="bpReq"> 请求断点
-          </label>
-          <label class="chk" title="开启后，符合过滤范围的响应会被挂起，等待修改/放行/丢弃">
-            <input type="checkbox" id="bpRes"> 响应断点
-          </label>
-          <button id="btnBreakToggle" class="btn warn sm"
-            title="只暂停新拦截，代理与抓包继续；已挂起的包仍可裁决">⏸ 暂停拦截</button>
-
-          <div class="filter-wrap">
-            <span class="filter-ico">⌕</span>
-            <input id="filter" class="filter" type="text"
-              placeholder="拦截域名 / URL（留空 = 拦截全部）；也用于列表显示过滤">
+          <!-- 第一行：主开关 + 窗口操作 -->
+          <div class="tb-row tb-line1">
+            <button id="toggleCapture" class="cta start">
+              <span class="cta-ico">▶</span><span id="captureLabel">开始捕获</span>
+            </button>
+            <div class="tb-iconbtns">
+              <button id="btnAdvToggle" class="btn ghost sm compact-only" title="展开端口、系统代理与断点等捕获选项">⚙ 选项</button>
+              <button id="btnTopmost" class="btn ghost sm" title="让窗口始终悬浮在其他应用上层"><span class="btn-ico">📌</span><span class="btn-label">置顶</span></button>
+              <button id="btnMini" class="btn ghost sm" title="缩小为 720×540 横版紧凑小窗，功能完整保留"><span class="btn-ico">🗗</span><span class="btn-label">小窗</span></button>
+            </div>
           </div>
-          <button id="clear" class="btn ghost">全部清空</button>
+
+          <!-- 过滤 -->
+          <div class="tb-row tb-filter">
+            <div class="filter-wrap">
+              <span class="filter-ico">⌕</span>
+              <input id="filter" class="filter" type="text"
+                placeholder="拦截域名 / URL（留空 = 拦截全部）；也用于列表显示过滤">
+            </div>
+            <button id="clear" class="btn ghost">清空</button>
+          </div>
+
+          <!-- 分通道开关 -->
+          <div class="tb-row tb-channels">
+            <div class="channel-bar" role="group" aria-label="分通道暂停">
+              <button type="button" class="chip-toggle" data-ch="http"
+                title="单独暂停 HTTP(S) 读取：代理仍正常转发、系统代理保留，但不记录新会话、不触发新拦截">HTTP 读取中</button>
+              <button type="button" class="chip-toggle" data-ch="pkt"
+                title="单独暂停/恢复网卡报文采集，不影响 HTTP 代理与网卡拦截">网卡读取中</button>
+              <button type="button" class="chip-toggle" data-ch="break"
+                title="暂停/恢复 HTTP 断点拦截；已挂起的包仍可修改、放行或丢弃">拦截中</button>
+            </div>
+          </div>
+
+          <!-- 高级捕获选项：小窗下折叠 -->
+          <div class="tb-row tb-adv">
+            <label class="field">端口
+              <input id="port" type="number" min="1024" max="65535" value="8888">
+            </label>
+
+            <label class="chk" title="启动时自动设置系统代理，停止时还原">
+              <input type="checkbox" id="autoProxy" checked> 系统代理
+            </label>
+            <label class="chk" title="开启后，符合过滤范围的请求会被挂起，等待修改/放行/丢弃">
+              <input type="checkbox" id="bpReq"> 请求断点
+            </label>
+            <label class="chk" title="开启后，符合过滤范围的响应会被挂起，等待修改/放行/丢弃">
+              <input type="checkbox" id="bpRes"> 响应断点
+            </label>
+            <button id="btnBreakToggle" class="btn warn sm"
+              title="只暂停新拦截，代理与抓包继续；已挂起的包仍可裁决">⏸ 暂停拦截</button>
+          </div>
         </header>
 
         <div class="cert-banner" id="certBanner" hidden>
@@ -75,6 +101,49 @@
             <button id="certInstall" class="btn warn">打开证书安装向导</button>
             <button id="certRecheck" class="btn ghost">我已完成，重新检测</button>
             <button id="certFolder" class="btn ghost">目录</button>
+          </div>
+        </div>
+
+        <!-- 应用更新提示（非模态，可推迟/跳过，不抢焦点） -->
+        <div class="update-banner app" id="appUpdateBanner" hidden>
+          <div class="banner-text">
+            <span class="dot info"></span>
+            <div class="banner-lines">
+              <div class="banner-title" id="appUpdateTitle">发现新版本</div>
+              <div class="banner-sub" id="appUpdateSub"></div>
+              <div class="progress-track" id="appUpdateProgWrap" hidden>
+                <div class="progress-bar" id="appUpdateBar"></div>
+                <span class="progress-text" id="appUpdatePct">0%</span>
+              </div>
+            </div>
+          </div>
+          <div class="banner-actions">
+            <button id="btnUpdDownload" class="btn primary sm">下载并安装</button>
+            <button id="btnUpdInstall" class="btn primary sm" hidden>立即静默安装</button>
+            <button id="btnUpdNotes" class="btn ghost sm">更新说明</button>
+            <button id="btnUpdLater" class="btn ghost sm">稍后</button>
+            <button id="btnUpdSkip" class="btn ghost sm">跳过此版本</button>
+          </div>
+        </div>
+
+        <!-- Npcap 缺失 / 可更新提示 -->
+        <div class="update-banner engine" id="npcapBanner" hidden>
+          <div class="banner-text">
+            <span class="dot warn"></span>
+            <div class="banner-lines">
+              <div class="banner-title" id="npcapBannerTitle">未检测到 Npcap</div>
+              <div class="banner-sub" id="npcapBannerSub"></div>
+              <div class="progress-track" id="npcapProgWrap" hidden>
+                <div class="progress-bar engine" id="npcapBar"></div>
+                <span class="progress-text" id="npcapPct">0%</span>
+              </div>
+            </div>
+          </div>
+          <div class="banner-actions">
+            <button id="btnNpDownload" class="btn primary sm">自动下载</button>
+            <button id="btnNpInstall" class="btn primary sm" hidden>启动安装向导</button>
+            <button id="btnNpPage" class="btn ghost sm">官网手动下载</button>
+            <button id="btnNpLater" class="btn ghost sm">稍后</button>
           </div>
         </div>
 
@@ -139,6 +208,10 @@
 
           <!-- 共用详情区 -->
           <div class="detail-col">
+            <div class="detail-backbar compact-only">
+              <button id="btnBackList" class="btn ghost sm">← 返回列表</button>
+              <span class="detail-back-title" id="detailBackTitle">详情</span>
+            </div>
             <div class="detail-tabs" id="detailTabs">
               <button class="tab active" data-tab="overview">概览</button>
               <button class="tab" data-tab="reqHeaders">请求头</button>
@@ -184,18 +257,30 @@
           <div class="page-head"><h2>设置</h2><p>外观、代理解密、根证书与 Npcap 采集引擎。</p></div>
 
           <div class="settings-grid">
+            <div class="set-tabs" role="tablist" aria-label="设置分类">
+              <button type="button" class="set-tab active" data-set-tab="general">常规与外观</button>
+              <button type="button" class="set-tab" data-set-tab="proxy">代理与网络</button>
+              <button type="button" class="set-tab" data-set-tab="cert">根证书</button>
+              <button type="button" class="set-tab" data-set-tab="engine">网卡引擎</button>
+              <button type="button" class="set-tab" data-set-tab="about">关于</button>
+            </div>
+
+            <!-- ========== 常规与外观 ========== -->
+            <div class="set-panel" data-set-panel="general">
             <!-- 外观与页面 -->
             <div class="card">
               <div class="card-title">外观与页面</div>
               <div class="form-row">
                 <label class="field">主题
                   <select id="setTheme" class="select-sm">
+                    <option value="system">跟随系统明暗</option>
                     <option value="dark">深色</option>
                     <option value="light">浅色</option>
                   </select>
                 </label>
                 <label class="field">强调色
                   <select id="setAccent" class="select-sm">
+                    <option value="system">跟随系统强调色</option>
                     <option value="blue">科技蓝</option>
                     <option value="violet">极光紫</option>
                     <option value="green">薄荷绿</option>
@@ -219,9 +304,28 @@
                 </label>
                 <label class="chk"><input type="checkbox" id="setAutoScroll" checked> 新数据自动滚动到底部</label>
               </div>
-              <p class="note">外观设置自动保存并立即生效；上下分栏也可直接拖动中间分隔条调整。</p>
+              <div class="form-row">
+                <label class="chk"><input type="checkbox" id="setTopmost"> 窗口始终置顶（悬浮在其他应用上层）</label>
+                <label class="chk"><input type="checkbox" id="setCompact"> 小窗紧凑模式（缩小窗口、压缩间距与次要列）</label>
+              </div>
+              <p class="note">外观设置自动保存并立即生效；上下分栏可直接拖动分隔条，小窗下仍可切换标签、查看详情与处理拦截。</p>
             </div>
 
+            <!-- 捕获通道独立开关 -->
+            <div class="card">
+              <div class="card-title">捕获通道独立暂停</div>
+              <p class="note">可单独暂停其中一路而不影响其他通道。HTTP(S) 暂停时代理仍在转发、系统代理保持不变，只是不再记录新会话、不触发新拦截；网卡读取暂停只停止 Npcap 采集，不影响 HTTP 代理与 WinDivert 网卡拦截。</p>
+              <div class="channel-bar settings">
+                <button type="button" class="chip-toggle" data-ch="http">HTTP 读取中</button>
+                <button type="button" class="chip-toggle" data-ch="pkt">网卡读取中</button>
+                <button type="button" class="chip-toggle" data-ch="break">拦截中</button>
+              </div>
+            </div>
+
+            </div><!-- /常规与外观 panel -->
+
+            <!-- ========== 代理与拦截 ========== -->
+            <div class="set-panel" data-set-panel="proxy" hidden>
             <!-- 代理 -->
             <div class="card">
               <div class="card-title">代理与系统网络</div>
@@ -244,6 +348,10 @@
               </div>
             </div>
 
+            </div><!-- /代理与拦截 panel -->
+
+            <!-- ========== 根证书 ========== -->
+            <div class="set-panel" data-set-panel="cert" hidden>
             <!-- 证书 -->
             <div class="card">
               <div class="card-head">
@@ -260,6 +368,10 @@
               <p class="note">根 CA 仅在首次缺失时生成一次；为各网站动态签发的站点证书会缓存复用，属正常现象。导入时选择“当前用户 → 受信任的根证书颁发机构”。</p>
             </div>
 
+            </div><!-- /根证书 panel -->
+
+            <!-- ========== 网卡引擎 ========== -->
+            <div class="set-panel" data-set-panel="engine" hidden>
             <!-- Npcap -->
             <div class="card">
               <div class="card-head">
@@ -268,15 +380,50 @@
               </div>
               <div class="sys-grid">
                 <div class="sys-item"><span class="k">Npcap 服务</span><span class="v" id="npcapSvc">—</span></div>
+                <div class="sys-item"><span class="k">已装版本</span><span class="v" id="npcapVersion">—</span></div>
+                <div class="sys-item"><span class="k">最新版本</span><span class="v" id="npcapLatest">—</span></div>
                 <div class="sys-item"><span class="k">wpcap 直连</span><span class="v" id="npcapWpcap">—</span></div>
                 <div class="sys-item"><span class="k">dumpcap 后备</span><span class="v" id="npcapDumpcap">—</span></div>
               </div>
-              <p class="note">已改为直接调用 Npcap 的 wpcap.dll，<b>不再依赖 Wireshark 的 dumpcap</b>。本软件不内置、不解包、不静默分发 Npcap；请从官网安装官方图形安装器，或手动指定 dumpcap.exe 作为后备。退出程序只释放抓包句柄，不会停用 Npcap 系统服务。</p>
+              <p class="note" id="npcapUpdateHint">已改为直接调用 Npcap 的 wpcap.dll，<b>不再依赖 Wireshark 的 dumpcap</b>。可自动检测官网新版本并下载官方图形安装器；安装时请在向导中勾选 “Install Npcap in WinPcap API-compatible Mode”。退出程序只释放抓包句柄，不会停用 Npcap 系统服务。</p>
+              <div class="progress-track wide" id="setNpcapProgWrap" hidden>
+                <div class="progress-bar engine" id="setNpcapBar"></div>
+                <span class="progress-text" id="setNpcapPct">0%</span>
+              </div>
               <div class="card-actions wrap">
-                <button id="setNpcapDownload" class="btn primary">打开 Npcap 官网</button>
+                <button id="setNpcapAuto" class="btn primary">下载并安装 Npcap</button>
+                <button id="setNpcapCheck" class="btn ghost">检查更新</button>
+                <button id="setNpcapDownload" class="btn ghost">打开官网</button>
                 <button id="setNpcapPick" class="btn ghost">运行已下载安装包</button>
                 <button id="setDumpcapPick" class="btn ghost">指定 dumpcap.exe</button>
                 <button id="btnEngineRefresh" class="btn ghost">重新检测</button>
+              </div>
+            </div>
+
+            </div><!-- /网卡引擎 panel -->
+
+            <!-- ========== 关于 ========== -->
+            <div class="set-panel" data-set-panel="about" hidden>
+            <!-- 软件更新 -->
+            <div class="card">
+              <div class="card-head">
+                <div class="card-title">软件更新</div>
+                <span class="pill" id="updState">启动时自动检查</span>
+              </div>
+              <div class="sys-grid">
+                <div class="sys-item"><span class="k">当前版本</span><span class="v" id="updCurrent">—</span></div>
+                <div class="sys-item"><span class="k">最新版本</span><span class="v" id="updLatest">—</span></div>
+              </div>
+              <p class="note" id="updNotes">每次启动自动检查 GitHub 最新 Release；发现新版本可下载后静默安装，也可以跳过该版本或稍后再提醒。</p>
+              <div class="progress-track wide" id="setUpdProgWrap" hidden>
+                <div class="progress-bar" id="setUpdBar"></div>
+                <span class="progress-text" id="setUpdPct">0%</span>
+              </div>
+              <div class="card-actions wrap">
+                <button id="btnUpdCheck" class="btn primary">检查更新</button>
+                <button id="btnUpdDownload2" class="btn primary" hidden>下载并安装</button>
+                <button id="btnUpdInstall2" class="btn primary" hidden>立即静默安装</button>
+                <button id="btnUpdRelease" class="btn ghost" hidden>打开发布页</button>
               </div>
             </div>
 
@@ -292,6 +439,7 @@
               </div>
               <p class="note">仅用于自有或已授权设备的调试与安全测试。网卡层不解密 TLS，HTTPS 明文由受信任根证书的本地代理提供。</p>
             </div>
+            </div><!-- /关于 panel -->
           </div>
         </div>
       </section>

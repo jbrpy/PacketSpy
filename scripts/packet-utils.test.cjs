@@ -1,5 +1,5 @@
 const assert = require('assert');
-const U = require('./src/core/packet-utils');
+const U = require('../src/core/packet-utils');
 
 function ipHeader(proto, src, dst, payloadLen) {
   const ip = Buffer.alloc(20);

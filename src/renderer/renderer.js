@@ -9,7 +9,7 @@ const $ = (id) => document.getElementById(id);
 const Domain = window.DomainUtil || null;
 
 const DEFAULT_APP = {
-  theme: 'dark', accent: 'blue', fontSize: 13,
+  theme: 'system', accent: 'system', fontSize: 13,
   density: 'comfortable', autoScroll: true, httpRatio: 55
 };
 
@@ -20,6 +20,11 @@ const state = {
   cert: null,
   proxyRunning: false,
   sniffRunning: false,
+  httpPaused: false, // 仅暂停 HTTP(S) 读取/记录/拦截，代理仍转发
+  topmost: false,
+  compact: false,
+  systemAccent: null,
+  detailOpen: false,
   detailKind: 'http',
   detailTab: 'overview',
   bodyHex: false,
@@ -130,6 +135,19 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
   });
 });
 
+// ------------------------------------------------------------ 设置页标签
+function switchSettingsTab(name) {
+  document.querySelectorAll('[data-set-tab]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.setTab === name);
+  });
+  document.querySelectorAll('[data-set-panel]').forEach((p) => {
+    p.hidden = p.dataset.setPanel !== name;
+  });
+}
+document.querySelectorAll('[data-set-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => switchSettingsTab(btn.dataset.setTab));
+});
+
 // ------------------------------------------------------------ 外观设置
 function applyRatio(pct) {
   const top = Math.min(80, Math.max(25, Number(pct) || 55));
@@ -142,24 +160,60 @@ function applyRatio(pct) {
   $('setRatioVal').textContent = `${top}%`;
 }
 
+function systemPrefersDark() {
+  try { return window.matchMedia('(prefers-color-scheme: dark)').matches; }
+  catch { return true; }
+}
+
 function applyAppearance(a) {
   state.appearance = { ...DEFAULT_APP, ...(a || {}) };
   const app = state.appearance;
   const root = document.documentElement;
-  root.dataset.theme = app.theme;
-  root.dataset.accent = app.accent;
+
+  // 主题：system 时解析为当前系统明暗。
+  const themeMode = app.theme === 'light' || app.theme === 'dark'
+    ? app.theme
+    : (systemPrefersDark() ? 'dark' : 'light');
+  root.dataset.theme = themeMode;
+
+  // 强调色：system 时使用主进程读取的 Windows 系统强调色（inline 覆盖变量）。
+  if (app.accent === 'system') {
+    root.dataset.accent = 'custom';
+    let hex = String(state.systemAccent || '').trim();
+    if (/^#[0-9a-fA-F]{8}$/.test(hex)) hex = hex.slice(0, 7); // 兼容带 alpha 的 #AARRGGBB
+    if (/^#[0-9a-fA-F]{6}$/.test(hex)) {
+      root.style.setProperty('--accent', hex);
+      // 派生一个同色系辅助色，避免渐变第二色仍是固定紫色。
+      root.style.setProperty('--accent-2', `color-mix(in srgb, ${hex} 62%, #6ea8ff)`);
+    } else {
+      root.style.removeProperty('--accent');
+      root.style.removeProperty('--accent-2');
+    }
+  } else {
+    root.dataset.accent = app.accent;
+    root.style.removeProperty('--accent');
+    root.style.removeProperty('--accent-2');
+  }
+
   document.body.classList.toggle('density-compact', app.density === 'compact');
   // Chromium 页面缩放，作为字号档位（Electron 即 Chromium）。
   document.body.style.zoom = (Number(app.fontSize) / 13).toFixed(3);
 
-  $('setTheme').value = app.theme;
-  $('setAccent').value = app.accent;
+  $('setTheme').value = ['system', 'light', 'dark'].includes(app.theme) ? app.theme : 'system';
+  $('setAccent').value = ['system', 'blue', 'violet', 'green'].includes(app.accent) ? app.accent : 'system';
   $('setDensity').value = app.density;
   $('setFontSize').value = app.fontSize;
   $('setFontVal').textContent = `${app.fontSize}px`;
   $('setAutoScroll').checked = app.autoScroll !== false;
   applyRatio(app.httpRatio);
 }
+
+// 系统明暗变化时，若用户选择“跟随系统”则实时切换。
+try {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if (state.appearance.theme === 'system') applyAppearance(state.appearance);
+  });
+} catch { /* 旧内核忽略 */ }
 
 function scheduleSaveAppearance() {
   clearTimeout(state.appSaveTimer);
@@ -323,6 +377,8 @@ async function selectSession(id) {
   state.selectedSession = id;
   state.selectedPacket = null;
   state.bodyHex = false;
+  setDetailOpen(true);
+  $('detailBackTitle').textContent = 'HTTP 会话详情';
   showHttpTabs();
   renderSessionList();
   const detail = await window.api.getSession(id);
@@ -537,14 +593,16 @@ function breakArmed() {
 /** 同步主界面“暂停/恢复拦截”按钮的文案与样式。 */
 function updateBreakToggle() {
   const btn = $('btnBreakToggle');
-  if (!btn) return;
   const armed = breakArmed();
-  btn.textContent = armed ? '⏸ 暂停拦截' : '▶ 恢复拦截';
-  btn.classList.toggle('warn', armed);
-  btn.classList.toggle('primary', !armed);
-  btn.title = armed
-    ? '只暂停新的拦截：代理与抓包继续运行，已挂起的包仍可修改、放行或丢弃'
-    : '重新开启断点（恢复暂停前的请求/响应选项）';
+  if (btn) {
+    btn.textContent = armed ? '⏸ 暂停拦截' : '▶ 恢复拦截';
+    btn.classList.toggle('warn', armed);
+    btn.classList.toggle('primary', !armed);
+    btn.title = armed
+      ? '只暂停新的拦截：代理与抓包继续运行，已挂起的包仍可修改、放行或丢弃'
+      : '重新开启断点（恢复暂停前的请求/响应选项）';
+  }
+  if (typeof updateChannels === 'function') updateChannels();
 }
 
 /** 统一持久化请求/响应断点开关并刷新 UI。 */
@@ -587,6 +645,173 @@ async function toggleBreakFromToolbar() {
   if (breakArmed()) await pauseNewBreaks();
   else await resumeBreaks();
 }
+
+// ------------------------------------------------------------ 分通道独立开关
+// 同步主界面与设置页中所有 data-ch 按钮（两组共用同一状态）。
+function updateChannels() {
+  const breakOn = breakArmed();
+  // 每一路：on=工作中(绿)；paused=可点恢复(橙)；idle=前置未启动(灰)。
+  const defs = {
+    http: {
+      on: state.proxyRunning && !state.httpPaused,
+      paused: state.proxyRunning && state.httpPaused,
+      idle: !state.proxyRunning,
+      onText: 'HTTP 读取中',
+      pausedText: 'HTTP 已暂停 · 点击恢复',
+      idleText: 'HTTP 未启动'
+    },
+    pkt: {
+      on: state.sniffRunning,
+      paused: !state.sniffRunning,
+      idle: false,
+      onText: '网卡读取中',
+      pausedText: '网卡已停止 · 点击启动',
+      idleText: '网卡已停止 · 点击启动'
+    },
+    break: {
+      on: breakOn,
+      paused: !breakOn,
+      idle: false,
+      onText: '拦截开启中',
+      pausedText: '拦截已暂停 · 点击恢复',
+      idleText: '拦截已暂停 · 点击恢复'
+    }
+  };
+  const shortName = { http: 'HTTP', pkt: '网卡', break: '拦截' };
+  document.querySelectorAll('[data-ch]').forEach((btn) => {
+    const d = defs[btn.dataset.ch];
+    if (!d) return;
+    btn.classList.toggle('is-on', !!d.on);
+    btn.classList.toggle('is-paused', !!d.paused);
+    btn.classList.toggle('is-idle', !!d.idle);
+    if (state.compact) {
+      const name = shortName[btn.dataset.ch] || '';
+      btn.textContent = d.on ? `${name} · 开` : (d.idle && btn.dataset.ch === 'http' ? `${name} · 关` : `${name} · 停`);
+    } else {
+      btn.textContent = d.on ? d.onText : (d.idle ? d.idleText : d.pausedText);
+    }
+    btn.disabled = false; // 允许点击后给出引导，而不是灰掉让用户找不到原因
+  });
+}
+
+async function toggleHttpPaused() {
+  if (!state.proxyRunning) {
+    setLog('HTTP 代理尚未启动：点“开始捕获”后即可单独暂停 HTTP 读取。');
+    return;
+  }
+  const next = !state.httpPaused;
+  try {
+    const r = await window.api.setHttpPaused(next);
+    if (r && r.ok) {
+      state.httpPaused = !!r.paused;
+      updateChannels();
+      setLog(state.httpPaused
+        ? 'HTTP(S) 读取已暂停：代理继续转发、系统代理保留，不再记录新会话或触发新拦截；已挂起的包仍可裁决。'
+        : 'HTTP(S) 读取已恢复。');
+    }
+  } catch (e) {
+    setLog(`切换 HTTP 读取失败：${e.message || e}`);
+  }
+}
+
+async function togglePacketCapture() {
+  try {
+    if (state.sniffRunning) {
+      await window.api.snifferStop();
+      state.sniffRunning = false;
+      setLog('网卡报文读取已单独暂停，HTTP 代理与网卡拦截不受影响。');
+    } else {
+      const iface = $('ifaceSelect').value;
+      if (!iface) {
+        setLog('请先在网卡下拉框选择要采集的网卡（或“全部网卡”）。');
+        return;
+      }
+      const sr = await window.api.snifferStart(iface);
+      state.sniffRunning = !!(sr && sr.running);
+      if (!state.sniffRunning) {
+        setLog((sr && sr.message) || '网卡采集未能启动，请确认已安装 Npcap。');
+      } else {
+        setLog('网卡报文读取已恢复。');
+      }
+    }
+  } catch (e) {
+    setLog(`切换网卡读取失败：${e.message || e}`);
+  }
+  updateCaptureUi();
+  updateChannels();
+}
+
+// 事件委托：主工具条与设置页的通道按钮共用。
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-ch]');
+  if (!btn) return;
+  if (btn.dataset.ch === 'http') toggleHttpPaused();
+  else if (btn.dataset.ch === 'pkt') togglePacketCapture();
+  else if (btn.dataset.ch === 'break') toggleBreakFromToolbar();
+});
+
+// ------------------------------------------------------------ 小窗主从切换
+function setDetailOpen(open) {
+  state.detailOpen = !!open;
+  document.body.classList.toggle('detail-open', state.detailOpen);
+}
+
+$('btnBackList').addEventListener('click', () => setDetailOpen(false));
+$('btnAdvToggle').addEventListener('click', () => {
+  document.body.classList.toggle('compact-adv');
+});
+
+// ------------------------------------------------------------ 置顶 / 小窗
+function applyWindowPrefs(patch) {
+  if (!patch) return;
+  if (Object.prototype.hasOwnProperty.call(patch, 'alwaysOnTop')) {
+    state.topmost = !!patch.alwaysOnTop;
+    const cb = $('setTopmost');
+    if (cb) cb.checked = state.topmost;
+    const b = $('btnTopmost');
+    if (b) {
+      b.classList.toggle('active', state.topmost);
+      b.innerHTML = state.topmost
+        ? '<span class="btn-ico">📌</span><span class="btn-label">已置顶</span>'
+        : '<span class="btn-ico">📌</span><span class="btn-label">置顶</span>';
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'compactMode')) {
+    state.compact = !!patch.compactMode;
+    document.body.classList.toggle('compact-mode', state.compact);
+    const cb = $('setCompact');
+    if (cb) cb.checked = state.compact;
+    const b = $('btnMini');
+    if (b) {
+      b.classList.toggle('active', state.compact);
+      b.innerHTML = state.compact
+        ? '<span class="btn-ico">🗗</span><span class="btn-label">退出小窗</span>'
+        : '<span class="btn-ico">🗗</span><span class="btn-label">小窗</span>';
+    }
+    if (typeof updateChannels === 'function') updateChannels();
+  }
+}
+
+async function toggleTopmost() {
+  const r = await window.api.setAlwaysOnTop(!state.topmost);
+  if (r && r.ok) applyWindowPrefs({ alwaysOnTop: r.alwaysOnTop });
+}
+
+async function toggleCompact() {
+  const r = await window.api.setCompact(!state.compact);
+  if (r && r.ok) applyWindowPrefs({ compactMode: r.compact });
+}
+
+$('btnTopmost').addEventListener('click', toggleTopmost);
+$('btnMini').addEventListener('click', toggleCompact);
+$('setTopmost').addEventListener('change', () => {
+  window.api.setAlwaysOnTop($('setTopmost').checked)
+    .then((r) => { if (r && r.ok) applyWindowPrefs({ alwaysOnTop: r.alwaysOnTop }); });
+});
+$('setCompact').addEventListener('change', () => {
+  window.api.setCompact($('setCompact').checked)
+    .then((r) => { if (r && r.ok) applyWindowPrefs({ compactMode: r.compact }); });
+});
 
 // 兼容弹窗内按钮命名。
 const pauseInterception = pauseNewBreaks;
@@ -760,6 +985,8 @@ $('packetRows').addEventListener('click', (e) => {
 async function selectPacket(id) {
   state.selectedPacket = id;
   state.selectedSession = null;
+  setDetailOpen(true);
+  $('detailBackTitle').textContent = '网卡报文详情';
   showPacketTabs();
   flushPackets();
   const p = await window.api.snifferDetail(id);
@@ -812,6 +1039,7 @@ async function clearHttp() {
   state.sessions.clear();
   state.verdicts.clear();
   state.selectedSession = null;
+  setDetailOpen(false);
   await window.api.clearSessions();
   showHttpTabs();
   $('detailBody').innerHTML = '<div class="placeholder">选择会话查看解密后的请求与响应</div>';
@@ -821,6 +1049,7 @@ async function clearPkt() {
   state.packets.clear();
   state.packetBuffer = [];
   state.selectedPacket = null;
+  setDetailOpen(false);
   await window.api.snifferClear();
   showPacketTabs();
   $('detailBody').innerHTML = '<div class="placeholder">选择报文查看十六进制转储</div>';
@@ -838,10 +1067,15 @@ function updateCaptureUi() {
   btn.classList.toggle('stop', on);
   $('captureLabel').textContent = on ? '停止捕获' : '开始捕获';
 
-  $('sideProxyDot').className = `dot ${state.proxyRunning ? 'ok' : ''}`;
-  $('sideProxyText').textContent = state.proxyRunning ? `代理运行中 :${state.settings.port || 8888}` : '代理未启动';
+  $('sideProxyDot').className = `dot ${state.proxyRunning ? (state.httpPaused ? 'warn' : 'ok') : ''}`;
+  $('sideProxyText').textContent = !state.proxyRunning
+    ? '代理未启动'
+    : state.httpPaused
+      ? `代理转发中（读取已暂停）:${state.settings.port || 8888}`
+      : `代理运行中 :${state.settings.port || 8888}`;
   $('sidePktDot').className = `dot ${state.sniffRunning ? 'ok' : ''}`;
   $('sidePktText').textContent = state.sniffRunning ? '网卡捕获中' : '网卡未启动';
+  if (typeof updateChannels === 'function') updateChannels();
 }
 
 async function refreshEngine() {
@@ -909,9 +1143,11 @@ async function startAll() {
     breakFilter: currentFilter()
   });
 
+  state.httpPaused = false; // 重新开始捕获时恢复 HTTP 读取（主进程 start 也会复位）
   try {
     const r = await window.api.startProxy(port);
     state.proxyRunning = !!(r && r.running);
+    if (r && r.paused) state.httpPaused = !!r.paused;
     if (r && r.error) setLog(`代理启动失败：${r.error}（端口可能被占用）`);
     else setLog(state.proxyRunning ? `MITM 代理已在 127.0.0.1:${port} 启动` : '代理启动失败');
   } catch (e) {
@@ -945,6 +1181,7 @@ async function stopAll() {
   try { await window.api.snifferStop(); } catch { /* 忽略 */ }
   state.proxyRunning = false;
   state.sniffRunning = false;
+  state.httpPaused = false;
   updateCaptureUi();
   setLog('捕获已停止，系统代理已还原，网卡句柄已释放');
 }
@@ -1073,7 +1310,291 @@ async function pickDumpcap() {
 }
 $('setDumpcapPick').addEventListener('click', pickDumpcap);
 $('btnDumpcapPick').addEventListener('click', pickDumpcap);
-$('btnEngineRefresh').addEventListener('click', async () => { await refreshEngine(); await loadInterfaces(); });
+$('btnEngineRefresh').addEventListener('click', async () => { await refreshEngine(); await refreshNpcap(); await loadInterfaces(); });
+
+// ------------------------------------------------------------ 更新中心（应用 + Npcap）
+const updUi = { info: null, file: null, busy: false, snoozed: false };
+const npUi = { info: null, file: null, busy: false, snoozed: false };
+
+function fmtSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+function setBusy(btn, busy, busyText) {
+  if (!btn) return;
+  if (busy) {
+    if (!btn.dataset.origin) btn.dataset.origin = btn.textContent;
+    btn.disabled = true;
+    if (busyText) btn.textContent = busyText;
+  } else {
+    btn.disabled = false;
+    if (btn.dataset.origin) btn.textContent = btn.dataset.origin;
+  }
+}
+
+function showProgress(ids, show) {
+  ids.wrap.forEach((id) => { const el = $(id); if (el) el.hidden = !show; });
+}
+function paintProgress(barIds, textIds, p) {
+  const pct = (p && typeof p.percent === 'number') ? p.percent : 0;
+  barIds.forEach((id) => { const el = $(id); if (el) el.style.width = `${pct}%`; });
+  const label = p && p.total
+    ? `${pct}% · ${fmtSize(p.received)} / ${fmtSize(p.total)}`
+    : `${pct}%`;
+  textIds.forEach((id) => { const el = $(id); if (el) el.textContent = label; });
+}
+
+/* ---------------- 应用自更新 ---------------- */
+
+function renderAppUpdate(info, manual) {
+  updUi.info = info || null;
+  const cur = (info && info.current) || state.appVersion || '';
+  if (cur) $('updCurrent').textContent = `v${cur}`;
+
+  if (!info || info.reachable === false) {
+    $('updState').className = 'pill warn';
+    $('updState').textContent = '检查失败（网络）';
+    $('updLatest').textContent = '未知';
+    if (manual) setLog('更新检查失败：无法连接 GitHub，请检查网络或代理后重试。');
+    return;
+  }
+
+  $('updLatest').textContent = info.latest ? `v${info.latest}` : '暂无 Release';
+  const has = !!info.hasUpdate;
+  const skipped = !!info.skipped;
+
+  $('btnUpdRelease').hidden = !info.htmlUrl;
+  $('btnUpdDownload2').hidden = !(has && info.asset);
+
+  if (has && !skipped) {
+    $('updState').className = 'pill warn';
+    $('updState').textContent = `可更新到 v${info.latest}`;
+    const size = info.asset ? ` · 安装包 ${fmtSize(info.asset.size)}` : '';
+    const notes = String(info.notes || '').replace(/[#*`>-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+    $('appUpdateTitle').textContent = `发现新版本 v${info.latest}`;
+    $('appUpdateSub').textContent = `${notes || '点击下载并静默安装。'}${size}`;
+    $('appUpdateBanner').hidden = updUi.snoozed;
+    $('btnUpdDownload').hidden = false;
+    $('btnUpdInstall').hidden = true;
+    $('appUpdateProgWrap').hidden = true;
+    $('setUpdProgWrap').hidden = true;
+    $('updNotes').textContent = notes || '发现新版本，可下载后静默安装，也可跳过或稍后提醒。';
+  } else if (has && skipped) {
+    $('updState').className = 'pill';
+    $('updState').textContent = `已跳过 v${info.latest}`;
+    $('appUpdateBanner').hidden = true;
+    $('updNotes').textContent = `已设置为跳过 v${info.latest}；如需更新可点“检查更新”后手动下载。`;
+  } else {
+    $('updState').className = 'pill ok';
+    $('updState').textContent = '已是最新';
+    $('appUpdateBanner').hidden = true;
+    $('updNotes').textContent = '当前已是 GitHub 上的最新正式版本。';
+    if (manual) setLog('当前已是最新版本。');
+  }
+}
+
+async function checkAppUpdate(manual) {
+  setBusy($('btnUpdCheck'), true, '检查中…');
+  try {
+    // 手动检查时强制返回，即使用户之前跳过了该版本。
+    const info = await window.api.checkAppUpdate(!!manual);
+    renderAppUpdate(info, manual);
+  } catch (e) {
+    renderAppUpdate({ reachable: false }, manual);
+  } finally {
+    setBusy($('btnUpdCheck'), false);
+  }
+}
+
+async function downloadAppUpdate() {
+  if (updUi.busy) return;
+  if (!updUi.info || !updUi.info.asset) {
+    if (updUi.info && updUi.info.htmlUrl) window.api.openReleasePage(updUi.info.htmlUrl);
+    return;
+  }
+  updUi.busy = true;
+  updUi.file = null;
+  $('btnUpdDownload').hidden = true;
+  $('btnUpdDownload2').hidden = true;
+  $('appUpdateProgWrap').hidden = false;
+  $('setUpdProgWrap').hidden = false;
+  paintProgress(['appUpdateBar', 'setUpdBar'], ['appUpdatePct', 'setUpdPct'], { percent: 0 });
+  setLog('开始下载新版本安装包…');
+  const r = await window.api.downloadAppUpdate(updUi.info);
+  updUi.busy = false;
+  if (r && r.ok) {
+    updUi.file = r.path;
+    paintProgress(['appUpdateBar', 'setUpdBar'], ['appUpdatePct', 'setUpdPct'], { percent: 100 });
+    $('btnUpdInstall').hidden = false;
+    $('btnUpdInstall2').hidden = false;
+    $('appUpdateSub').textContent = '下载完成，点“立即静默安装”后程序会自动关闭并完成升级（系统代理会先还原）。';
+    setLog(`更新包已下载：${r.path}`);
+  } else {
+    $('appUpdateProgWrap').hidden = true;
+    $('setUpdProgWrap').hidden = true;
+    $('btnUpdDownload').hidden = false;
+    $('btnUpdDownload2').hidden = false;
+    setLog(`更新下载失败：${(r && r.message) || '未知错误'}`);
+  }
+}
+
+async function installAppUpdate() {
+  if (!updUi.file) return;
+  setBusy($('btnUpdInstall'), true, '正在退出并安装…');
+  setBusy($('btnUpdInstall2'), true, '正在退出并安装…');
+  const r = await window.api.installAppUpdate(updUi.file);
+  if (r && r.ok) {
+    setLog('正在静默安装更新，程序即将关闭…');
+  } else {
+    setBusy($('btnUpdInstall'), false);
+    setBusy($('btnUpdInstall2'), false);
+    setLog(`安装失败：${(r && r.message) || '未知错误'}`);
+  }
+}
+
+$('btnUpdCheck').addEventListener('click', () => checkAppUpdate(true));
+$('btnUpdDownload').addEventListener('click', downloadAppUpdate);
+$('btnUpdDownload2').addEventListener('click', downloadAppUpdate);
+$('btnUpdInstall').addEventListener('click', installAppUpdate);
+$('btnUpdInstall2').addEventListener('click', installAppUpdate);
+$('btnUpdNotes').addEventListener('click', () => updUi.info && window.api.openReleasePage(updUi.info.htmlUrl));
+$('btnUpdRelease').addEventListener('click', () => updUi.info && window.api.openReleasePage(updUi.info.htmlUrl));
+$('btnUpdLater').addEventListener('click', () => { updUi.snoozed = true; $('appUpdateBanner').hidden = true; });
+$('btnUpdSkip').addEventListener('click', async () => {
+  const v = updUi.info && updUi.info.latest;
+  if (v) await window.api.skipAppVersion(v);
+  $('appUpdateBanner').hidden = true;
+  $('updState').className = 'pill';
+  $('updState').textContent = `已跳过 v${v || ''}`;
+  setLog(`已跳过版本 v${v || ''}，可在“关于与更新”中手动检查。`);
+});
+if (window.api.onUpdateProgress) {
+  window.api.onUpdateProgress((p) => paintProgress(['appUpdateBar', 'setUpdBar'], ['appUpdatePct', 'setUpdPct'], p));
+}
+
+/* ---------------- Npcap 检测 / 下载 / 安装 ---------------- */
+
+function renderNpcap(info) {
+  npUi.info = info || null;
+  if (!info) return;
+
+  $('npcapVersion').textContent = info.version
+    ? `v${info.version}${info.versionSource === 'file' ? '（文件版本）' : ''}`
+    : (info.installed ? '已安装（版本未知）' : '未检测到');
+  $('npcapLatest').textContent = info.latest ? `v${info.latest}` : (info.reachable ? '未解析到' : '检测失败');
+
+  const needInstall = !info.installed || !info.captureReady;
+  const canUpdate = !!info.updateAvailable;
+  const autoBtn = $('setNpcapAuto');
+
+  if (needInstall) {
+    autoBtn.hidden = false;
+    autoBtn.textContent = info.latest ? `下载 Npcap v${info.latest}` : '下载 Npcap 安装包';
+    $('npcapUpdateHint').textContent = '未检测到可用的 Npcap/wpcap 采集能力。可自动下载官方图形安装器，安装时请勾选 “Install Npcap in WinPcap API-compatible Mode”；在此之前 HTTP(S) 代理抓包仍可正常使用。';
+  } else if (canUpdate) {
+    autoBtn.hidden = false;
+    autoBtn.textContent = `更新到 Npcap v${info.latest}`;
+    $('npcapUpdateHint').textContent = `当前 v${info.version}，官网最新 v${info.latest}，建议更新。更新不会影响系统代理与已捕获数据。`;
+  } else {
+    autoBtn.hidden = true;
+    $('npcapUpdateHint').textContent = info.latest
+      ? `已是检测到的最新版本（v${info.latest}）。如网卡枚举异常，可重新运行安装包并勾选 WinPcap 兼容模式。`
+      : '已检测到采集能力；未能联网核对最新版本，可打开官网确认。安装时请勾选 WinPcap API 兼容模式。';
+  }
+
+  // 顶部横幅：缺失或可更新，且未跳过/本次未推迟。
+  let showBanner = false;
+  if (!npUi.snoozed && !info.skipped) {
+    if (needInstall) {
+      $('npcapBannerTitle').textContent = '未检测到 Npcap 采集引擎';
+      $('npcapBannerSub').textContent = '网卡流量捕获需要 Npcap。可自动下载官方图形安装器并由你完成安装；HTTP(S) 代理解密不受影响。';
+      $('btnNpDownload').hidden = false;
+      $('btnNpInstall').hidden = true;
+      $('npcapProgWrap').hidden = true;
+      showBanner = true;
+    } else if (canUpdate) {
+      $('npcapBannerTitle').textContent = `Npcap 有新版本 v${info.latest}`;
+      $('npcapBannerSub').textContent = `当前 v${info.version}，可下载官方安装包并覆盖更新。`;
+      $('btnNpDownload').hidden = false;
+      $('btnNpInstall').hidden = true;
+      $('npcapProgWrap').hidden = true;
+      showBanner = true;
+    }
+  }
+  $('npcapBanner').hidden = !showBanner;
+}
+
+async function refreshNpcap() {
+  try {
+    const info = await window.api.npcapCheck();
+    renderNpcap(info);
+    return info;
+  } catch (e) {
+    setLog(`Npcap 版本检测失败：${e.message || e}`);
+    return null;
+  }
+}
+
+async function npcapAutoAction() {
+  // 已下载：同一按钮变为“启动安装向导”。
+  if (npUi.file) {
+    const r = await window.api.npcapLaunch(npUi.file);
+    setLog((r && r.message) || (r && r.ok ? '已启动安装向导。' : '启动安装向导失败。'));
+    if (r && r.ok) {
+      $('npcapBanner').hidden = true;
+      npUi.snoozed = true;
+    }
+    return;
+  }
+  if (npUi.busy) return;
+  npUi.busy = true;
+  $('btnNpDownload').hidden = true;
+  $('setNpcapAuto').disabled = true;
+  $('npcapProgWrap').hidden = false;
+  $('setNpcapProgWrap').hidden = false;
+  paintProgress(['npcapBar', 'setNpcapBar'], ['npcapPct', 'setNpcapPct'], { percent: 0 });
+  setLog('正在从 npcap.com 下载官方安装包…');
+  const r = await window.api.npcapDownload();
+  npUi.busy = false;
+  $('setNpcapAuto').disabled = false;
+  if (r && r.ok) {
+    npUi.file = r.path;
+    paintProgress(['npcapBar', 'setNpcapBar'], ['npcapPct', 'setNpcapPct'], { percent: 100 });
+    $('btnNpInstall').hidden = false;
+    $('btnNpInstall').textContent = '启动安装向导';
+    $('setNpcapAuto').textContent = '启动安装向导';
+    $('npcapBannerSub').textContent = '下载完成，点“启动安装向导”，在 UAC 与图形界面中完成安装（建议勾选 WinPcap 兼容模式）。';
+    setLog(`Npcap 安装包已下载：${r.path}`);
+    // 直接拉起图形向导，用户仍需在 UAC/向导中确认。
+    const lr = await window.api.npcapLaunch(r.path);
+    if (lr && lr.message) setLog(lr.message);
+  } else {
+    $('npcapProgWrap').hidden = true;
+    $('setNpcapProgWrap').hidden = true;
+    $('btnNpDownload').hidden = false;
+    if (r && r.code === 'no-url' && r.pageUrl) {
+      window.api.npcapOpenPage();
+    }
+    setLog(`Npcap 下载失败：${(r && r.message) || '未知错误'}，已为你打开官网。`);
+  }
+}
+
+$('btnNpDownload').addEventListener('click', npcapAutoAction);
+$('btnNpInstall').addEventListener('click', npcapAutoAction);
+$('setNpcapAuto').addEventListener('click', npcapAutoAction);
+$('setNpcapCheck').addEventListener('click', async () => {
+  setBusy($('setNpcapCheck'), true, '检测中…');
+  await refreshNpcap();
+  setBusy($('setNpcapCheck'), false);
+});
+$('btnNpPage').addEventListener('click', () => window.api.npcapOpenPage());
+$('btnNpLater').addEventListener('click', () => { npUi.snoozed = true; $('npcapBanner').hidden = true; });
+if (window.api.onNpcapProgress) {
+  window.api.onNpcapProgress((p) => paintProgress(['npcapBar', 'setNpcapBar'], ['npcapPct', 'setNpcapPct'], p));
+}
 
 $('setOpenData').addEventListener('click', () => window.api.openCertFolder());
 
@@ -1457,11 +1978,29 @@ if (window.api.onWdCrashed) window.api.onWdCrashed(() => {
     state.cert = info.cert;
     state.engine = info.engine;
     $('setVersion').textContent = `v${info.version || '0.4.0'}`;
-
-    state.appearance = { ...DEFAULT_APP, ...(state.settings.appearance || {}) };
-    applyAppearance(state.appearance);
+    state.appVersion = info.version || '';
+    $('updCurrent').textContent = `v${info.version || ''}`;
 
     const s = state.settings;
+    const appPrefs = { ...DEFAULT_APP, ...(s.appearance || {}) };
+    // 按需求：升级后首次进入默认让明暗主题与强调色跟随系统；仅迁移一次，之后尊重手动选择。
+    if (!appPrefs.followSystemMigrated) {
+      appPrefs.theme = 'system';
+      appPrefs.accent = 'system';
+      appPrefs.followSystemMigrated = true;
+      s.appearance = appPrefs;
+      window.api.saveSettings({ appearance: { ...appPrefs } }).catch(() => {});
+    }
+    state.appearance = appPrefs;
+    try { state.systemAccent = await window.api.getSystemAccent(); } catch { /* 忽略 */ }
+    applyAppearance(state.appearance);
+    if (window.api.onAccentChanged) {
+      window.api.onAccentChanged((c) => {
+        state.systemAccent = c;
+        if (state.appearance.accent === 'system') applyAppearance(state.appearance);
+      });
+    }
+
     $('port').value = s.port || 8888;
     $('setPort').value = s.port || 8888;
     $('autoProxy').checked = s.autoSystemProxy !== false;
@@ -1470,15 +2009,21 @@ if (window.api.onWdCrashed) window.api.onWdCrashed(() => {
     $('bpReq').checked = !!s.breakOnRequest;
     $('bpRes').checked = !!s.breakOnResponse;
     $('filter').value = s.breakFilter || '';
+    applyWindowPrefs({ alwaysOnTop: !!s.alwaysOnTop, compactMode: !!s.compactMode });
     updateBreakToggle();
+    updateChannels();
 
     renderCert(info.cert);
     renderSessionList();
     flushPackets();
     updateCaptureUi();
     refreshEngine();
+    refreshNpcap().catch(() => {});
     loadInterfaces();
     refreshSys();
+
+    // 启动后静默检查应用更新与 Npcap 版本；网络失败不打扰，仅在设置页体现。
+    setTimeout(() => { checkAppUpdate(false).catch(() => {}); }, 2600);
 
     const sessions = await window.api.listSessions();
     (sessions || []).forEach((x) => state.sessions.set(x.id, x));

@@ -526,3 +526,352 @@ input[type="range"] { accent-color: var(--accent); width: 132px; height: 4px; }
 .wd-http-row .wd-http-name { flex: 0 1 110px; }
 .wd-http-row #wdHttpFind, .wd-http-row #wdHttpReplace { flex: 1 1 150px; min-width: 120px; }
 
+/* ============================================================
+   v0.7.0 分通道开关 / 置顶 / 小窗紧凑模式
+   ============================================================ */
+.channel-bar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.channel-bar.settings { margin: 12px 0 4px; }
+.chip-toggle {
+  font-size: 11.5px; font-weight: 700; line-height: 1; padding: 7px 12px;
+  border-radius: 999px; cursor: pointer; white-space: nowrap;
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--dim);
+  transition: background .15s, border-color .15s, color .15s, transform .1s;
+}
+.chip-toggle:hover { color: var(--text); border-color: #33445c; transform: translateY(-1px); }
+.chip-toggle.is-on {
+  color: #6fe3a8; border-color: rgba(47,191,113,.55);
+  background: rgba(47,191,113,.13);
+}
+.chip-toggle.is-paused {
+  color: #f3b45a; border-color: rgba(240,160,60,.5);
+  background: rgba(240,160,60,.13);
+}
+.chip-toggle.is-idle { color: var(--faint); background: var(--panel-2); opacity: .8; }
+
+#btnTopmost.active, #btnMini.active {
+  color: #9cc0ff; border-color: var(--accent);
+  background: rgba(79,140,255,.15);
+}
+
+/* 顶栏分组：宽屏下分组容器不产生盒子，子元素仍按原自动换行流排列。 */
+.tb-row { display: contents; }
+.tb-iconbtns { display: inline-flex; align-items: center; gap: 8px; }
+.compact-only { display: none; }
+.detail-backbar { display: none; }
+
+/* ============ 小窗（4:3 横版 720×540）：分组收纳 + 列表/详情主从切换 ============ */
+body.compact-mode .sidebar { width: 50px; padding: 10px 6px; }
+body.compact-mode .brand { justify-content: center; gap: 0; }
+body.compact-mode .brand-text,
+body.compact-mode .nav-item > span:not(.nav-ico),
+body.compact-mode .side-status { display: none; }
+body.compact-mode .nav-item { justify-content: center; padding: 9px 0; }
+body.compact-mode .nav-ico { font-size: 16px; }
+
+body.compact-mode .topbar {
+  flex-direction: column; align-items: stretch; gap: 8px; padding: 9px 10px;
+}
+body.compact-mode .tb-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+body.compact-mode .tb-line1 .cta { flex: 1 1 auto; justify-content: center; padding: 9px 12px; }
+body.compact-mode .tb-iconbtns { flex: 0 0 auto; gap: 6px; }
+body.compact-mode .tb-iconbtns .btn { padding: 8px 10px; }
+body.compact-mode .tb-iconbtns .btn-label { display: none; }
+body.compact-mode .tb-filter .filter-wrap { flex: 1 1 auto; min-width: 0; max-width: none; }
+body.compact-mode .tb-filter #clear { flex: 0 0 auto; }
+body.compact-mode .filter { padding: 8px 10px 8px 28px; }
+
+/* 通道芯片单行横滑，不占多行高度。 */
+body.compact-mode .tb-channels { overflow: hidden; }
+body.compact-mode .channel-bar {
+  flex-wrap: nowrap; width: 100%; overflow-x: auto; padding-bottom: 1px;
+  scrollbar-width: none; -ms-overflow-style: none;
+}
+body.compact-mode .channel-bar::-webkit-scrollbar { display: none; }
+body.compact-mode .chip-toggle { padding: 6px 11px; font-size: 11.5px; }
+
+/* 端口/代理/断点等收进“选项”折叠面板。 */
+body.compact-mode .tb-adv {
+  display: none; flex-wrap: wrap; align-items: center; gap: 9px;
+  padding: 9px 10px; border: 1px solid var(--border-soft);
+  border-radius: 11px; background: var(--panel-2);
+}
+body.compact-mode.compact-adv .tb-adv { display: flex; }
+body.compact-mode .tb-adv .field input { width: 64px; padding: 6px 8px; }
+
+/* 列表 / 详情主从切换：未选中时列表占满，选中后详情占满，带返回。 */
+body.compact-mode .workspace { flex-direction: column; }
+body.compact-mode .list-split { flex: 1 1 auto; border-right: none; min-height: 0; }
+body.compact-mode .split-pane { min-height: 84px; }
+body.compact-mode .detail-col { display: none; }
+body.compact-mode.detail-open .list-split { display: none; }
+body.compact-mode.detail-open .detail-col { display: flex; flex: 1 1 auto; min-height: 0; }
+
+body.compact-mode .detail-backbar {
+  display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
+  padding: 7px 10px; border-bottom: 1px solid var(--border-soft);
+}
+.detail-back-title {
+  font-size: 12.5px; font-weight: 700; color: var(--dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+body.compact-mode .pane-head { padding: 6px 9px; gap: 6px; }
+body.compact-mode .pane-title { font-size: 12px; }
+body.compact-mode .pane-tools {
+  gap: 6px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+}
+body.compact-mode .pane-tools::-webkit-scrollbar { display: none; }
+body.compact-mode .pane-tools .hint { display: none; }
+body.compact-mode .pane-tools .select-sm { min-width: 118px; max-width: 150px; }
+body.compact-mode .pane-tools .btn,
+body.compact-mode .pane-tools .mini-btn { white-space: nowrap; }
+
+/* HTTP 表隐藏：类型/请求大小/响应大小/耗时；网卡表隐藏：长度/标志。 */
+body.compact-mode #httpPane th:nth-child(n+6),
+body.compact-mode #httpPane td:nth-child(n+6),
+body.compact-mode #packetPane th:nth-child(n+6),
+body.compact-mode #packetPane td:nth-child(n+6) { display: none; }
+
+body.compact-mode .detail-tabs { padding: 6px 8px 0; overflow-x: auto; flex: 0 0 auto; }
+body.compact-mode .detail-tabs .tab { padding: 7px 10px; font-size: 11.5px; white-space: nowrap; }
+body.compact-mode .detail-body { padding: 10px; }
+body.compact-mode .meta-grid { grid-template-columns: 1fr; gap: 7px; }
+
+/* 底部状态栏单行横滑，避免统计项被压成竖排。 */
+body.compact-mode .statusbar {
+  flex-wrap: nowrap; gap: 13px; padding: 5px 10px;
+  overflow-x: auto; scrollbar-width: none;
+}
+body.compact-mode .statusbar::-webkit-scrollbar { display: none; }
+body.compact-mode .statusbar span { white-space: nowrap; flex: 0 0 auto; }
+body.compact-mode .statusbar .log { display: none; }
+
+body.compact-mode .cert-banner { padding: 8px 10px; }
+body.compact-mode .banner-actions { flex-wrap: wrap; }
+
+/* 设置页单列、卡片更紧凑。 */
+body.compact-mode .page-scroll { padding: 12px; }
+body.compact-mode .settings-grid { gap: 12px; }
+body.compact-mode .card { padding: 14px; }
+body.compact-mode .form-row { gap: 8px; }
+
+/* ============ 设置页标签导航 ============ */
+.set-tabs {
+  display: flex; flex-wrap: wrap; gap: 6px; position: sticky; top: 0; z-index: 6;
+  padding: 6px; border: 1px solid var(--border-soft); border-radius: 13px;
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  backdrop-filter: blur(8px);
+}
+.set-tab {
+  border: 1px solid transparent; background: transparent; color: var(--dim);
+  padding: 8px 15px; border-radius: 9px; cursor: pointer;
+  font-size: 12.5px; font-weight: 700; white-space: nowrap; transition: .15s;
+}
+.set-tab:hover { color: var(--text); background: var(--panel-2); }
+.set-tab.active {
+  color: #fff; border-color: transparent;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.set-panel { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+/* 小窗下设置标签单行横滑。 */
+body.compact-mode .set-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+body.compact-mode .set-tabs::-webkit-scrollbar { display: none; }
+body.compact-mode .set-tab { padding: 7px 13px; font-size: 12px; }
+body.compact-mode .set-panel { gap: 12px; }
+
+/* ============ 横版小窗（宽度充足）：顶栏压成两行，让出列表高度 ============ */
+@media (min-width: 660px) {
+  body.compact-mode .topbar {
+    flex-direction: row; flex-wrap: wrap; align-items: center;
+    gap: 8px 10px; padding: 8px 10px;
+  }
+  body.compact-mode .tb-line1 { flex: 0 0 auto; width: auto; }
+  body.compact-mode .tb-line1 .cta { flex: 0 0 auto; padding: 8px 14px; }
+  body.compact-mode .tb-filter { flex: 1 1 220px; width: auto; }
+  body.compact-mode .tb-channels { flex: 1 1 100%; }
+  body.compact-mode .tb-adv { flex: 1 1 100%; }
+}
+
+/* 矮高度下进一步收紧列表密度。 */
+body.compact-mode .split-pane { min-height: 68px; }
+body.compact-mode .pane-head { padding: 4px 9px; }
+body.compact-mode .grid th,
+body.compact-mode .grid td { padding-top: 5px; padding-bottom: 5px; }
+body.compact-mode .splitter-h { height: 6px; }
+
+/* ============ 更新横幅 / 下载进度条 ============ */
+.update-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  margin: 10px 14px 0; padding: 11px 14px; border-radius: 13px;
+  border: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+}
+.update-banner.app {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-soft));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 14%, var(--panel)), var(--panel) 62%);
+}
+.update-banner.engine {
+  border-color: color-mix(in srgb, var(--orange, #e0a83d) 42%, var(--border-soft));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--orange, #e0a83d) 12%, var(--panel)), var(--panel) 62%);
+}
+.update-banner .banner-text { align-items: flex-start; flex: 1; min-width: 0; }
+.banner-lines { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.banner-title { font-weight: 800; font-size: 13px; color: var(--text); }
+.banner-sub { font-size: 12px; color: var(--dim); line-height: 1.5; overflow-wrap: anywhere; }
+.dot.info {
+  background: var(--accent); margin-top: 5px;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.update-banner .banner-actions { flex-wrap: wrap; justify-content: flex-end; }
+
+.progress-track {
+  position: relative; height: 8px; min-width: 200px; margin-top: 8px;
+  border-radius: 99px; overflow: hidden;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
+.progress-track.wide { height: 10px; margin: 10px 0 2px; }
+.progress-bar {
+  position: absolute; inset: 0 auto 0 0; width: 0%;
+  border-radius: 99px; transition: width .18s ease;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+}
+.progress-bar.engine { background: linear-gradient(90deg, var(--orange, #e0a83d), #e0813c); }
+.progress-text {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 800; line-height: 1; color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .65);
+}
+
+body.compact-mode .update-banner {
+  flex-direction: column; align-items: stretch; gap: 8px;
+  margin: 8px 8px 0; padding: 9px 10px;
+}
+body.compact-mode .update-banner .banner-actions { justify-content: flex-start; }
+body.compact-mode .progress-track { min-width: 0; }
+
+/* ============================================================
+   v0.8.1 纯色扁平主题（“把主题改为纯色”）
+   单一中性底色 + 实色卡片；移除装饰渐变 / 毛玻璃 / 彩色光晕 /
+   悬浮位移。状态点、选中行、拦截高亮等功能色仍保留为实色。
+   ============================================================ */
+:root,
+:root[data-theme="dark"] {
+  --bg: #0e1013;
+  --sidebar: #0b0d10;
+  --panel: #15181d;
+  --panel-2: #1b1f26;
+  --panel-3: #232832;
+  --border: #2a303a;
+  --border-soft: #222831;
+  --shadow: 0 10px 30px rgba(0, 0, 0, .38);
+}
+:root[data-theme="light"] {
+  --bg: #f4f5f7;
+  --sidebar: #eceef1;
+  --panel: #ffffff;
+  --panel-2: #f6f7f9;
+  --panel-3: #eceef1;
+  --border: #dce0e5;
+  --border-soft: #e7e9ed;
+  --shadow: 0 10px 30px rgba(20, 28, 40, .10);
+}
+
+/* 去掉装饰渐变，统一为实色 */
+.brand-logo,
+.nav-item.active::before,
+.tab.active::after,
+.progress-bar,
+.progress-bar.engine,
+.set-tab.active { background-image: none !important; }
+
+.brand-logo { background: var(--accent) !important; box-shadow: none !important; }
+.nav-item.active {
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel)) !important;
+}
+.nav-item.active::before { background: var(--accent) !important; }
+.set-tab.active { background: var(--accent) !important; box-shadow: none !important; }
+.progress-bar { background: var(--accent) !important; }
+.progress-bar.engine { background: var(--orange) !important; }
+
+.topbar,
+:root[data-theme="light"] .topbar { background: var(--panel) !important; }
+.statusbar,
+:root[data-theme="light"] .statusbar { background: var(--panel-2) !important; }
+
+.cta.start { background: var(--green) !important; box-shadow: none !important; }
+.cta.stop { background: var(--red) !important; box-shadow: none !important; }
+.cta.start:hover,
+.cta.stop:hover { filter: brightness(.95); transform: none !important; }
+
+.cert-banner {
+  background: color-mix(in srgb, var(--orange) 10%, var(--panel)) !important;
+}
+.update-banner { box-shadow: none !important; }
+.update-banner.app {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel)) !important;
+}
+.update-banner.engine {
+  background: color-mix(in srgb, var(--orange) 9%, var(--panel)) !important;
+}
+
+.set-tabs { background: var(--panel) !important; backdrop-filter: none !important; }
+.modal-mask { backdrop-filter: none !important; }
+.modal-editor,
+:root[data-theme="light"] .modal-editor {
+  background: var(--panel) !important;
+  border-color: var(--border) !important;
+  box-shadow: var(--shadow) !important;
+}
+
+/* 状态点不再发光 */
+.dot.ok, .dot.warn, .dot.err, .dot.info, .dot.pause { box-shadow: none !important; }
+
+/* 输入框聚焦去掉扩散光环，仅保留实色描边 */
+.filter:focus,
+.field input:focus,
+.field select:focus,
+.select-sm:focus,
+.code-area:focus { box-shadow: none !important; }
+
+/* 浅色下的浅底块统一为中性 panel-2，去掉偏蓝灰 */
+:root[data-theme="light"] pre.body-view,
+:root[data-theme="light"] .code-area,
+:root[data-theme="light"] .bypass-box,
+:root[data-theme="light"] .cert-info,
+:root[data-theme="light"] .sys-item,
+:root[data-theme="light"] .filter,
+:root[data-theme="light"] .field input,
+:root[data-theme="light"] .field select,
+:root[data-theme="light"] .select-sm { background: var(--panel-2) !important; }
+
+/* 空列表提示垂直居中、增加呼吸感，避免贴在表头下方 */
+.grid .empty-row td { padding: 48px 16px !important; text-align: center; }
+
+/* ---- 进一步“少特效”：去掉过渡/循环动画/悬浮位移，仅保留即时颜色反馈 ---- */
+*, *::before, *::after {
+  transition: none !important;
+  animation: none !important;
+}
+.cta:hover,
+.chip-toggle:hover,
+.btn:hover,
+.mini-btn:hover,
+.nav-item:hover,
+.set-tab:hover { transform: none !important; }
+
+/* 拦截呼吸点改为常亮实色，不闪烁 */
+.row-badge .badge-dot { animation: none !important; opacity: 1 !important; }
+
+/* 浮层只用极淡阴影 + 实色边框分层，不使用彩色投影 */
+.modal-editor,
+.ctx-menu,
+.set-tabs,
+.update-banner { box-shadow: 0 2px 10px rgba(0, 0, 0, .08) !important; }
+:root[data-theme="dark"] .modal-editor,
+:root[data-theme="dark"] .ctx-menu,
+:root[data-theme="dark"] .set-tabs,
+:root[data-theme="dark"] .update-banner { box-shadow: 0 2px 12px rgba(0, 0, 0, .35) !important; }
+

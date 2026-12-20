@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('api', {
   // 代理
   startProxy: (port) => ipcRenderer.invoke('proxy:start', port),
   stopProxy: () => ipcRenderer.invoke('proxy:stop'),
+  setHttpPaused: (paused) => ipcRenderer.invoke('capture:setHttpPaused', paused),
   restoreSystemProxy: () => ipcRenderer.invoke('proxy:restore'),
   systemProxyStatus: () => ipcRenderer.invoke('proxy:systemStatus'),
   defaultBypass: () => ipcRenderer.invoke('proxy:defaultBypass'),
@@ -33,6 +34,20 @@ contextBridge.exposeInMainWorld('api', {
   engineDownload: () => ipcRenderer.invoke('engine:openDownload'),
   pickNpcap: () => ipcRenderer.invoke('engine:pickNpcap'),
   pickDumpcap: () => ipcRenderer.invoke('engine:pickDumpcap'),
+
+  // Npcap 版本检测 / 官网下载 / 图形安装向导
+  npcapCheck: () => ipcRenderer.invoke('npcap:check'),
+  npcapDownload: () => ipcRenderer.invoke('npcap:download'),
+  npcapLaunch: (file) => ipcRenderer.invoke('npcap:launch', file),
+  npcapOpenPage: () => ipcRenderer.invoke('npcap:openPage'),
+  skipNpcapVersion: (v) => ipcRenderer.invoke('npcap:skipVersion', v),
+
+  // 应用自更新（GitHub Release）
+  checkAppUpdate: (force) => ipcRenderer.invoke('app:checkUpdate', { force }),
+  downloadAppUpdate: (info) => ipcRenderer.invoke('app:downloadUpdate', info),
+  installAppUpdate: (file) => ipcRenderer.invoke('app:installUpdate', file),
+  skipAppVersion: (v) => ipcRenderer.invoke('app:skipVersion', v),
+  openReleasePage: (url) => ipcRenderer.invoke('app:openReleasePage', url),
 
   // 网卡嗅探
   snifferInterfaces: () => ipcRenderer.invoke('sniffer:interfaces'),
@@ -50,6 +65,18 @@ contextBridge.exposeInMainWorld('api', {
   wdClearDns: () => ipcRenderer.invoke('wd:clear-dns'),
   wdElevate: () => ipcRenderer.invoke('wd:elevate'),
 
+  // 窗口形态
+  setAlwaysOnTop: (on) => ipcRenderer.invoke('win:setAlwaysOnTop', on),
+  setCompact: (on) => ipcRenderer.invoke('win:setCompact', on),
+
+  // 系统强调色
+  getSystemAccent: () => ipcRenderer.invoke('system:accent'),
+  onAccentChanged: (cb) => {
+    const handler = (_event, color) => { try { cb(color); } catch { /* 忽略 */ } };
+    ipcRenderer.on('system:accent-changed', handler);
+    return () => ipcRenderer.removeListener('system:accent-changed', handler);
+  },
+
   // 剪贴板
   copyText: (text) => clipboard.writeText(String(text == null ? '' : text)),
 
@@ -64,5 +91,17 @@ contextBridge.exposeInMainWorld('api', {
   onWdLog: (cb) => ipcRenderer.on('wd:log', (_e, t) => cb(t)),
   onWdStats: (cb) => ipcRenderer.on('wd:stats', (_e, s) => cb(s)),
   onWdDns: (cb) => ipcRenderer.on('wd:dns', (_e, items) => cb(items)),
-  onWdCrashed: (cb) => ipcRenderer.on('wd:crashed', (_e, info) => cb(info))
+  onWdCrashed: (cb) => ipcRenderer.on('wd:crashed', (_e, info) => cb(info)),
+
+  // 下载进度
+  onUpdateProgress: (cb) => {
+    const h = (_e, p) => { try { cb(p); } catch { /* 忽略 */ } };
+    ipcRenderer.on('update:progress', h);
+    return () => ipcRenderer.removeListener('update:progress', h);
+  },
+  onNpcapProgress: (cb) => {
+    const h = (_e, p) => { try { cb(p); } catch { /* 忽略 */ } };
+    ipcRenderer.on('npcap:progress', h);
+    return () => ipcRenderer.removeListener('npcap:progress', h);
+  }
 });

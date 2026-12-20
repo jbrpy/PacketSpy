@@ -248,12 +248,16 @@ class MitmProxy extends EventEmitter {
     this.breakOnRequest = false;
     this.breakOnResponse = false;
     this.breakFilter = ''; // 断点域名过滤；为空表示拦截全部
+    // 软暂停“读取”：代理仍正常转发并保留系统代理，但不记录会话、不触发断点挂起。
+    // 与 stop() 不同，暂停期间浏览器网络不中断；恢复后原有断点勾选继续生效。
+    this.capturePaused = false;
     this._pending = new Map(); // sessionId -> { stage, resolve }
     this._clients = new Set();
   }
 
   start() {
     if (this.running) return Promise.resolve();
+    this.capturePaused = false; // 重新启动代理时恢复读取
     return new Promise((resolve, reject) => {
       this.server = net.createServer((sock) => this._onClient(sock).catch((err) => {
         this.emit('log', `连接处理异常: ${err.stack || err.message}`);
@@ -272,6 +276,7 @@ class MitmProxy extends EventEmitter {
   }
 
   stop() {
+    this.capturePaused = false; // 停止即结束软暂停态，下次启动默认读取
     if (!this.running) return;
     this.running = false;
     for (const sock of this._clients) sock.destroy();
@@ -292,7 +297,20 @@ class MitmProxy extends EventEmitter {
     this.breakFilter = String(text || '').trim();
   }
 
+  /** 暂停/恢复 HTTP(S) 读取（记录与断点），不停止代理转发。 */
+  setCapturePaused(paused) {
+    this.capturePaused = !!paused;
+    if (this.capturePaused) {
+      // 暂停读取时不应再产生新的挂起；已挂起的包保留，用户仍可裁决。
+      this.emit('log', '已暂停 HTTP(S) 读取：代理继续转发，但不记录新会话、不触发新拦截。');
+    } else {
+      this.emit('log', '已恢复 HTTP(S) 读取。');
+    }
+    return this.capturePaused;
+  }
+
   _breakAllowed(session) {
+    if (this.capturePaused) return false;
     return shouldBreak(session, this.breakFilter);
   }
 
@@ -672,10 +690,12 @@ class MitmProxy extends EventEmitter {
       startedAt: Date.now(),
       upstream: null
     };
-    this.sessions.set(id, session);
-    if (this.sessions.size > this.maxSessions) {
-      const first = this.sessions.keys().next().value;
-      this.sessions.delete(first);
+    if (!this.capturePaused) {
+      this.sessions.set(id, session);
+      if (this.sessions.size > this.maxSessions) {
+        const first = this.sessions.keys().next().value;
+        this.sessions.delete(first);
+      }
     }
     this._pushUpdate(session);
     return session;
@@ -734,6 +754,7 @@ class MitmProxy extends EventEmitter {
   }
 
   _pushUpdate(session) {
+    if (this.capturePaused) return; // 软暂停期间不向界面推送会话
     this.emit('session-updated', this.buildSummary(session));
   }
 
