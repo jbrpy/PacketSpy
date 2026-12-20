@@ -1,7 +1,7 @@
 {
   "name": "packetspy",
   "productName": "截流 PacketSpy",
-  "version": "0.4.6",
+  "version": "0.5.0",
   "description": "截流 PacketSpy —— 本地全协议抓包、HTTPS 解密、拦截、查看与改包工具",
   "main": "src/main/main.js",
   "author": "PacketSpy",
@@ -29,6 +29,20 @@
     "asarUnpack": [
       "**/node_modules/koffi/**",
       "**/src/core/**"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/windivert/sdk/WinDivert-2.2.2-A/x64/",
+        "to": "windivert/",
+        "filter": [
+          "WinDivert.dll",
+          "WinDivert64.sys"
+        ]
+      },
+      {
+        "from": "vendor/windivert/sdk/WinDivert-2.2.2-A/LICENSE",
+        "to": "windivert/LICENSE-WinDivert.txt"
+      }
     ],
     "win": {
       "target": "nsis"

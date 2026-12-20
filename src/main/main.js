@@ -7,12 +7,14 @@
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const dns = require('dns').promises;
+const { spawn, execFile } = require('child_process');
 const { CertificateManager } = require('../core/ca');
 const { MitmProxy } = require('../core/proxy');
 const { SystemProxy, defaultBypass } = require('../core/proxy-settings');
 const { detectDriver, setDumpcapPath } = require('../core/pcap');
 const { SnifferClient } = require('../core/sniffer-client');
+const { WdBlocker, resolveWdDir, isElevatedSync } = require('../core/wd-engine');
 const { SettingsStore } = require('../core/settings-store');
 
 const dataDir = path.join(app.getPath('appData'), 'PacketSpy');
@@ -39,6 +41,7 @@ const DEFAULT_SETTINGS = {
   breakOnResponse: false,
   breakFilter: '',
   dumpcapPath: '',
+  wdRules: [],
   appearance: {
     theme: 'dark',
     accent: 'blue',
@@ -58,6 +61,10 @@ let store = null;
 let settings = { ...DEFAULT_SETTINGS };
 // 渲染进程异常销毁时置位，window-all-closed 据此重建窗口而不是让整个代理/抓包进程退出。
 let rendererGone = false;
+// 启动时代理异常自愈的 Promise，供 app:init 等待并提示渲染层。
+let proxyRecovery = null;
+// WinDivert 网卡层阻断句柄（内核 DROP 过滤器），同一时刻最多一个活动规则集。
+let wdBlocker = null;
 
 function syncProxySettings() {
   if (!proxy) return;
@@ -159,6 +166,13 @@ app.whenReady().then(() => {
     buildEngine(settings.port);
 
     systemProxy = new SystemProxy(dataDir);
+    // 上次被强杀/断电可能留下指向本地的系统代理，启动时自愈，避免“打不开网页”。
+    proxyRecovery = systemProxy.recoverStale(settings.port)
+      .then((r) => {
+        if (r && r.recovered) bootLog('检测到上次异常退出残留的系统代理，已自动还原');
+        return r;
+      })
+      .catch((e) => { bootLog(`启动代理自愈失败: ${e.message}`); return { recovered: false }; });
     // 网卡采集运行在独立子进程：wpcap/koffi 原生崩溃只结束采集进程，不拖垮主程序与代理。
     sniffer = new SnifferClient();
     sniffer.on('packet', (p) => queuePacketBatch(p));
@@ -224,9 +238,19 @@ async function shutdown() {
     Promise.resolve().then(() => { if (systemProxy) return systemProxy.restore(); }).catch((e) => bootLog(`还原代理异常: ${e.message}`))
   ];
   let timer = null;
-  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 5000); });
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 6000); });
   await Promise.race([Promise.all(tasks), timeout]);
   if (timer) clearTimeout(timer);
+  // 若异步还原因超时/reg 卡住未删掉备份，这里用同步方式再兜底一次，
+  // 保证 app.exit 前系统代理注册表一定已还原（避免退出后无法上网）。
+  try {
+    if (systemProxy && fs.existsSync(systemProxy.backupFile)) {
+      systemProxy.restoreSync();
+      bootLog('shutdown 同步兜底还原系统代理完成');
+    }
+  } catch (e) { bootLog(`同步还原代理异常: ${e.message}`); }
+  // 关闭网卡阻断句柄（若启用），驱动规则随即失效。
+  try { if (wdBlocker) wdBlocker.stop(); } catch (e) { bootLog(`关闭网卡阻断异常: ${e.message}`); }
   bootLog('shutdown 结束');
 }
 
@@ -237,10 +261,26 @@ app.on('before-quit', (e) => {
   if (shuttingDown) return;
   shuttingDown = true;
   shutdown().finally(() => {
+    if (pendingElevate) scheduleElevatedRelaunch();
     bootLog('清理完成，app.exit(0)');
     app.exit(0);
   });
 });
+
+// 网卡阻断需要管理员：先正常退出并释放单实例锁，再由延迟脚本以 UAC 重启，
+// 避免新提权实例与尚未退出的旧实例争抢单实例锁。
+let pendingElevate = false;
+function scheduleElevatedRelaunch() {
+  try {
+    const exe = process.execPath.replace(/'/g, "''");
+    const cmd = `Start-Sleep -Milliseconds 700; Start-Process -FilePath '${exe}' -Verb RunAs`;
+    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', cmd],
+      { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    bootLog('已安排管理员方式重启');
+  } catch (e) {
+    bootLog(`安排提权重启失败: ${e.message}`);
+  }
+}
 
 app.on('will-quit', () => bootLog('will-quit'));
 
@@ -262,13 +302,18 @@ function certStatus() {
   return { trusted: certs.isRootTrusted(), details: certs.getRootCaDetails() };
 }
 
-ipcMain.handle('app:init', async () => ({
-  version: app.getVersion(),
-  cert: certStatus(),
-  proxy: { running: !!(proxy && proxy.running), port: settings.port },
-  settings: { ...settings },
-  engine: detectDriver()
-}));
+ipcMain.handle('app:init', async () => {
+  const recovery = proxyRecovery ? await proxyRecovery : { recovered: false };
+  return {
+    version: app.getVersion(),
+    cert: certStatus(),
+    proxy: { running: !!(proxy && proxy.running), port: settings.port },
+    settings: { ...settings },
+    engine: detectDriver(),
+    proxyRecovery: recovery || { recovered: false },
+    wd: wdStatus()
+  };
+});
 
 ipcMain.handle('settings:get', () => ({ ...settings }));
 
@@ -442,3 +487,106 @@ ipcMain.handle('sniffer:stop', async () => {
 ipcMain.handle('sniffer:list', () => sniffer.listPackets());
 ipcMain.handle('sniffer:detail', (_e, id) => sniffer.getPacket(id));
 ipcMain.handle('sniffer:clear', () => { sniffer.clear(); return true; });
+
+// ------------------------------------------------------------- WinDivert 网卡阻断
+
+function wdStatus() {
+  const base = wdBlocker
+    ? wdBlocker.status()
+    : {
+        running: false,
+        elevated: isElevatedSync(),
+        available: false,
+        dllDir: resolveWdDir(),
+        filter: '',
+        ruleCount: 0,
+        startedAt: 0
+      };
+  // 未创建句柄时也要如实反映运行时文件是否齐全。
+  if (!wdBlocker) {
+    try {
+      const probe = new WdBlocker();
+      base.available = probe.available();
+    } catch { /* 忽略 */ }
+  }
+  return { ...base, savedRules: Array.isArray(settings.wdRules) ? settings.wdRules : [] };
+}
+
+async function resolveRuleIps(rule) {
+  const host = String((rule && rule.host) || '').trim();
+  if (!host) return [];
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return [host];
+  try {
+    const addrs = await dns.resolve4(host);
+    if (!addrs.length) throw new Error('无 A 记录');
+    return addrs;
+  } catch (e) {
+    const err = new Error(`域名“${host}”解析失败（${e.code || e.message}），可直接填写 IP，或检查 DNS 后重试`);
+    err.code = 'dns';
+    throw err;
+  }
+}
+
+ipcMain.handle('wd:status', () => wdStatus());
+
+// 仅解析域名，供界面在添加规则时预览将生效的 IP。
+ipcMain.handle('wd:resolve', async (_e, host) => {
+  try {
+    const ips = await resolveRuleIps({ host });
+    return { ok: true, ips };
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+});
+
+ipcMain.handle('wd:start', async (_e, rules) => {
+  try {
+    if (!isElevatedSync()) {
+      return { ok: false, code: 'elevation', message: '网卡层阻断需要管理员权限加载 WinDivert 驱动。' };
+    }
+    if (!Array.isArray(rules) || !rules.length) {
+      return { ok: false, message: '请先添加至少一条阻断规则（地址或端口）。' };
+    }
+    const resolved = [];
+    for (const r of rules) {
+      const ips = await resolveRuleIps(r);
+      resolved.push({
+        direction: r.direction || 'out',
+        proto: r.proto || 'any',
+        port: r.port || null,
+        host: String(r.host || '').trim(),
+        ips
+      });
+    }
+    if (!wdBlocker) wdBlocker = new WdBlocker();
+    const res = wdBlocker.start(resolved);
+    settings.wdRules = rules;
+    if (store) store.set({ wdRules: rules });
+    bootLog(`WinDivert 阻断已启动（${resolved.length} 条规则）: ${res.filter}`);
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('wd:log', `网卡阻断已生效：${res.filter}`);
+    }
+    return { ok: true, ...res, status: wdStatus() };
+  } catch (e) {
+    bootLog(`wd:start 失败: ${e.message}${e.win32Code ? ` (win32=${e.win32Code})` : ''}`);
+    return { ok: false, message: e.message, win32Code: e.win32Code, code: e.code };
+  }
+});
+
+ipcMain.handle('wd:stop', () => {
+  try {
+    if (wdBlocker) wdBlocker.stop();
+    bootLog('WinDivert 阻断已停止，过滤器已移除');
+    if (win && !win.isDestroyed()) win.webContents.send('wd:log', '网卡阻断已停止，相关流量恢复正常。');
+    return { ok: true, status: wdStatus() };
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+});
+
+// 以管理员身份重启整个应用（会先正常还原系统代理与抓包句柄）。
+ipcMain.handle('wd:elevate', () => {
+  pendingElevate = true;
+  app.quit();
+  return { ok: true };
+});

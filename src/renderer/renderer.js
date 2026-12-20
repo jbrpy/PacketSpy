@@ -1093,6 +1093,137 @@ window.api.onSession((s) => {
 window.api.onLog((t) => setLog(t));
 
 // ------------------------------------------------------------ 启动
+// ------------------------------------------------- WinDivert 网卡阻断
+const wdState = { rules: [], running: false, elevated: false, available: true, filter: '' };
+
+function wdRuleLabel(r) {
+  const dir = r.direction === 'in' ? '入站' : r.direction === 'both' ? '双向' : '出站';
+  const proto = (r.proto || 'any').toUpperCase();
+  const target = r.host || '*';
+  const port = r.port ? `:${r.port}` : '';
+  return `${dir} · ${proto} · ${target}${port}`;
+}
+
+function renderWdRules() {
+  const box = $('wdRuleList');
+  if (!box) return;
+  if (!wdState.rules.length) {
+    box.innerHTML = '<div class="hint" style="padding:8px 2px">还没有规则。例如：出站 TCP 到某 IP/域名的 443 端口。</div>';
+    return;
+  }
+  box.innerHTML = wdState.rules.map((r, i) => `
+    <div class="wd-rule-row">
+      <span class="wd-rule-text">${escapeHtml(wdRuleLabel(r))}</span>
+      <button class="mini-btn" data-wd-del="${i}">删除</button>
+    </div>`).join('');
+}
+
+function renderWd() {
+  const admin = $('wdAdminPill');
+  const run = $('wdRunPill');
+  if (admin) {
+    admin.textContent = wdState.elevated ? '管理员权限' : '需要管理员';
+    admin.className = `pill ${wdState.elevated ? 'ok' : 'warn'}`;
+  }
+  if (run) {
+    run.textContent = wdState.running ? '阻断运行中' : '未运行';
+    run.className = `pill ${wdState.running ? 'danger' : 'ok'}`;
+  }
+  const start = $('btnWdStart');
+  const stop = $('btnWdStop');
+  const elev = $('btnWdElevate');
+  if (start) start.hidden = wdState.running || !wdState.elevated;
+  if (stop) stop.hidden = !wdState.running;
+  if (elev) elev.hidden = wdState.elevated || wdState.running;
+  const fp = $('wdFilterPreview');
+  if (fp) fp.textContent = wdState.running && wdState.filter ? `内核过滤器：${wdState.filter}` : '';
+  renderWdRules();
+}
+
+async function refreshWd() {
+  try {
+    const s = await window.api.wdStatus();
+    wdState.elevated = !!s.elevated;
+    wdState.available = s.available !== false;
+    wdState.running = !!s.running;
+    wdState.filter = s.filter || '';
+    if (!wdState.rules.length && Array.isArray(s.savedRules)) wdState.rules = s.savedRules;
+    renderWd();
+    if (!wdState.available) setWdMsg('未找到 WinDivert 运行文件，请重新安装最新版安装包。');
+  } catch (e) {
+    setWdMsg(`状态获取失败：${e.message || e}`);
+  }
+}
+
+function setWdMsg(t) {
+  const el = $('wdMsg');
+  if (el) el.textContent = t || '';
+}
+
+function openWdModal() {
+  $('wdModal').hidden = false;
+  setWdMsg('');
+  refreshWd();
+}
+
+$('btnWd').addEventListener('click', openWdModal);
+$('btnWdClose').addEventListener('click', () => { $('wdModal').hidden = true; });
+$('wdModal').addEventListener('click', (e) => { if (e.target === $('wdModal')) $('wdModal').hidden = true; });
+
+$('btnWdAdd').addEventListener('click', () => {
+  const host = $('wdHost').value.trim();
+  const portRaw = $('wdPort').value.trim();
+  const port = portRaw ? Number(portRaw) : null;
+  if (!host && !port) { setWdMsg('请至少填写目标地址或端口，避免添加会断开全部网络的宽规则。'); return; }
+  if (port != null && (!Number.isInteger(port) || port < 1 || port > 65535)) { setWdMsg('端口需为 1–65535 的整数。'); return; }
+  const proto = $('wdProto').value;
+  if (port != null && proto !== 'tcp' && proto !== 'udp') { setWdMsg('按端口阻断时协议请选择 TCP 或 UDP。'); return; }
+  wdState.rules.push({ direction: $('wdDirection').value, proto, host, port });
+  $('wdHost').value = '';
+  $('wdPort').value = '';
+  setWdMsg('');
+  renderWdRules();
+});
+
+$('wdRuleList').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-wd-del]');
+  if (!btn) return;
+  wdState.rules.splice(Number(btn.dataset.wdDel), 1);
+  renderWdRules();
+});
+
+$('btnWdStart').addEventListener('click', async () => {
+  if (!wdState.rules.length) { setWdMsg('请先添加至少一条规则。'); return; }
+  setWdMsg('正在加载驱动并下发规则…');
+  const r = await window.api.wdStart(wdState.rules);
+  if (r && r.ok) {
+    wdState.running = true;
+    wdState.filter = r.filter || '';
+    setWdMsg('阻断已生效。可随时点“停止并恢复网络”。');
+  } else if (r && r.code === 'elevation') {
+    wdState.elevated = false;
+    setWdMsg(r.message || '需要管理员权限。');
+  } else {
+    setWdMsg(`启动失败：${(r && r.message) || '未知错误'}`);
+  }
+  renderWd();
+});
+
+$('btnWdStop').addEventListener('click', async () => {
+  const r = await window.api.wdStop();
+  wdState.running = false;
+  wdState.filter = '';
+  setWdMsg(r && r.ok ? '已停止，网络恢复。' : `停止异常：${(r && r.message) || ''}`);
+  renderWd();
+});
+
+$('btnWdElevate').addEventListener('click', async () => {
+  setWdMsg('将保存当前状态、还原系统代理，并以管理员身份重启；请在 UAC 弹窗点“是”。');
+  try { await window.api.wdElevate(); } catch { /* 应用即将退出 */ }
+});
+
+if (window.api.onWdLog) window.api.onWdLog((t) => setLog(t));
+
 (async function init() {
   try {
     const info = await window.api.init();
@@ -1131,7 +1262,18 @@ window.api.onLog((t) => setLog(t));
     (pkts || []).forEach((p) => state.packets.set(p.id, p));
     flushPackets();
 
-    setLog('就绪：点“开始捕获”同时启动代理解密与 wpcap 网卡采集');
+    if (info.wd) {
+      wdState.elevated = !!info.wd.elevated;
+      wdState.available = info.wd.available !== false;
+      wdState.running = !!info.wd.running;
+      wdState.filter = info.wd.filter || '';
+      if (Array.isArray(info.wd.savedRules)) wdState.rules = info.wd.savedRules;
+    }
+    if (info.proxyRecovery && info.proxyRecovery.recovered) {
+      setLog('检测到上次程序异常退出后系统代理未还原，已自动恢复你原来的代理设置。');
+    } else {
+      setLog('就绪：点“开始捕获”同时启动代理解密与 wpcap 网卡采集');
+    }
   } catch (e) {
     setLog(`初始化失败：${e.message || e}`);
   }

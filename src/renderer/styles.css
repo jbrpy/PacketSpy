@@ -446,3 +446,26 @@ input[type="range"] { accent-color: var(--accent); width: 132px; height: 4px; }
 :root[data-theme="light"] .field input,
 :root[data-theme="light"] .select-sm { background: #f5f8fc; }
 
+/* ============ WinDivert 网卡阻断弹窗 ============ */
+.wd-editor { max-width: 760px; width: min(760px, 92vw); }
+.wd-body { display: flex; flex-direction: column; gap: 12px; }
+.wd-status-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wd-status-row .hint { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+.pill.danger { color: #ffb3ae; background: rgba(240,86,79,.16); border: 1px solid rgba(240,86,79,.4); }
+.wd-add-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.wd-host { flex: 1 1 220px; min-width: 180px; }
+.wd-port { width: 110px; }
+.wd-rule-list {
+  border: 1px solid var(--border-soft); border-radius: 10px; padding: 6px 10px;
+  max-height: 210px; overflow: auto; display: flex; flex-direction: column; gap: 4px;
+}
+.wd-rule-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 4px; border-bottom: 1px solid rgba(30,42,58,.4);
+}
+.wd-rule-row:last-child { border-bottom: none; }
+.wd-rule-text { font-family: var(--mono); font-size: 12.5px; color: var(--text); word-break: break-all; }
+.wd-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wd-actions .hint { flex: 1 1 200px; }
+.wd-body .note { margin: 0; }
+

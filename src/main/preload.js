@@ -42,6 +42,13 @@ contextBridge.exposeInMainWorld('api', {
   snifferDetail: (id) => ipcRenderer.invoke('sniffer:detail', id),
   snifferClear: () => ipcRenderer.invoke('sniffer:clear'),
 
+  // WinDivert 网卡层阻断
+  wdStatus: () => ipcRenderer.invoke('wd:status'),
+  wdResolve: (host) => ipcRenderer.invoke('wd:resolve', host),
+  wdStart: (rules) => ipcRenderer.invoke('wd:start', rules),
+  wdStop: () => ipcRenderer.invoke('wd:stop'),
+  wdElevate: () => ipcRenderer.invoke('wd:elevate'),
+
   // 剪贴板
   copyText: (text) => clipboard.writeText(String(text == null ? '' : text)),
 
@@ -52,5 +59,6 @@ contextBridge.exposeInMainWorld('api', {
   onLog: (cb) => ipcRenderer.on('log', (_e, t) => cb(t)),
   onSnifferPacket: (cb) => ipcRenderer.on('sniffer:packet', (_e, p) => cb(p)),
   onSnifferPackets: (cb) => ipcRenderer.on('sniffer:packets', (_e, arr) => cb(arr)),
-  onSnifferLog: (cb) => ipcRenderer.on('sniffer:log', (_e, t) => cb(t))
+  onSnifferLog: (cb) => ipcRenderer.on('sniffer:log', (_e, t) => cb(t)),
+  onWdLog: (cb) => ipcRenderer.on('wd:log', (_e, t) => cb(t))
 });

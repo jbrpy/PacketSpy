@@ -114,6 +114,7 @@
                 <div class="pane-tools">
                   <select id="ifaceSelect" class="select-sm"></select>
                   <span class="hint" id="snifferHint">随“开始捕获”一并启动</span>
+                  <button id="btnWd" class="btn ghost sm" title="基于 WinDivert 的网卡层实时阻断（IP/端口/协议）">网卡拦截</button>
                   <button id="btnNpcapDownload" class="btn ghost sm">Npcap 下载</button>
                   <button id="btnNpcapPick" class="btn ghost sm">安装包向导</button>
                   <button id="btnDumpcapPick" class="btn ghost sm">指定解析器</button>
@@ -329,6 +330,62 @@
         <div class="spacer"></div>
         <button id="btnEditPassthrough" class="btn ghost">原样放行</button>
         <button id="btnEditSend" class="btn primary">放行修改内容</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 网卡层阻断（WinDivert） ============ -->
+  <div class="modal-mask" id="wdModal" hidden>
+    <div class="modal-editor wd-editor">
+      <div class="editor-head">
+        <div>
+          <div class="editor-title">网卡层拦截（WinDivert）</div>
+          <div class="editor-url" id="wdSubtitle">按 IP / 端口 / 协议实时丢弃数据包</div>
+        </div>
+        <button class="icon-x" id="btnWdClose" title="关闭">×</button>
+      </div>
+
+      <div class="editor-body wd-body">
+        <div class="wd-status-row">
+          <span class="pill" id="wdAdminPill">权限检测中</span>
+          <span class="pill" id="wdRunPill">未运行</span>
+          <span class="hint" id="wdFilterPreview"></span>
+        </div>
+
+        <div class="wd-add-row">
+          <select id="wdDirection" class="select-sm" title="方向">
+            <option value="out">出站（本机→目标）</option>
+            <option value="in">入站（外部→本机）</option>
+            <option value="both">双向</option>
+          </select>
+          <select id="wdProto" class="select-sm" title="协议">
+            <option value="tcp">TCP</option>
+            <option value="udp">UDP</option>
+            <option value="icmp">ICMP</option>
+            <option value="any">任意</option>
+          </select>
+          <input id="wdHost" class="input-sm wd-host" type="text"
+            placeholder="目标 IP 或域名（可留空，但需填端口）">
+          <input id="wdPort" class="input-sm wd-port" type="number" min="1" max="65535"
+            placeholder="端口">
+          <button id="btnWdAdd" class="btn primary sm">添加规则</button>
+        </div>
+        <div class="hint">每条规则至少填写“地址”或“端口”，避免误断全部网络；域名按当前解析到的 IPv4 生效。</div>
+
+        <div class="wd-rule-list" id="wdRuleList"></div>
+
+        <div class="wd-actions">
+          <button id="btnWdElevate" class="btn warn" hidden>以管理员身份重启并启用</button>
+          <button id="btnWdStart" class="btn danger">开始阻断</button>
+          <button id="btnWdStop" class="btn ghost" hidden>停止并恢复网络</button>
+          <span class="hint" id="wdMsg"></span>
+        </div>
+
+        <p class="note">
+          说明：命中规则的数据包由 WinDivert 内核过滤器直接丢弃；停止、关闭本程序或进程异常退出时，
+          过滤器都会立即移除并恢复网络。网卡层看到的 HTTPS 仍是密文，按域名/路径修改 HTTPS 请使用上方 HTTP 断点。
+          本功能不替代 Npcap 被动抓包，二者可同时运行。
+        </p>
       </div>
     </div>
   </div>
