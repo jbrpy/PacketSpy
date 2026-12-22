@@ -2,17 +2,43 @@
  * app-updater.js —— 截流 PacketSpy 应用自更新
  *
  * 数据源：GitHub 公开仓库 jbrpy/PacketSpy 的最新 Release。
- * 只负责“检测 / 选包 / 下载 / 启动安装器”，不负责退出主进程
- * （退出前必须先还原系统代理，由 main.js 的 shutdown() 统一处理）。
+ *
+ * 弱网策略（v0.8.2）：
+ *  - 版本检测：GitHub API 直连 → 加速镜像代理 API → releases/latest 网页重定向兜底；
+ *  - 安装包下载：加速镜像 / 官方源多线路故障转移，.part 断点续传，
+ *    按 GitHub 声明大小与可选 SHA256 校验，避免镜像损坏或篡改；
+ *  - 只负责“检测 / 选包 / 下载 / 启动安装器”，退出前还原代理由 main.js shutdown() 处理。
  */
 const path = require('path');
 const { spawn } = require('child_process');
-const { fetchJson, downloadToFile } = require('./net-http');
+const { fetchJson, fetchText } = require('./net-http');
+const { downloadWithFailover } = require('./download-manager');
 const { isNewer } = require('./version-utils');
 
 const REPO_OWNER = 'jbrpy';
 const REPO_NAME = 'PacketSpy';
 const LATEST_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+const LATEST_WEB_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+
+// 公共 GitHub 加速前缀（前缀 + 完整原始 URL）。仅内置实测可用的线路，
+// 其余公共代理失效/劫持频繁，不内置；下载后统一做大小与 SHA256 校验。
+const MIRROR_PREFIXES = [
+  'https://gh-proxy.com/'
+];
+
+function viaMirrors(url) {
+  return MIRROR_PREFIXES.map((p) => p + url);
+}
+
+/** 下载候选地址：默认镜像优先（国内网络），preferSource 可固定上次成功线路。 */
+function buildDownloadUrls(officialUrl, preferSource) {
+  if (!officialUrl) return [];
+  const mirrors = viaMirrors(officialUrl);
+  const ordered = preferSource === 'official'
+    ? [officialUrl, ...mirrors]
+    : [...mirrors, officialUrl];
+  return [...new Set(ordered.filter(Boolean))];
+}
 
 function pickInstallerAsset(assets) {
   const list = Array.isArray(assets) ? assets : [];
@@ -28,51 +54,142 @@ function pickInstallerAsset(assets) {
   );
 }
 
+function pickShaAsset(assets, installerName) {
+  const list = Array.isArray(assets) ? assets : [];
+  const shas = list.filter((a) => a && /\.sha256$/i.test(a.name || ''));
+  if (!shas.length) return null;
+  if (installerName) {
+    const exact = shas.find((a) => a.name === `${installerName}.sha256` || a.name === `${installerName}.sha256.txt`);
+    if (exact) return exact;
+  }
+  return shas[0];
+}
+
+/** 网页兜底：抓 releases/latest 最终 HTML 中的 tag。 */
+async function fetchLatestTagFromWeb() {
+  try {
+    const html = await fetchText(LATEST_WEB_URL, { timeout: 10000 });
+    const m = /\/releases\/tag\/([^"<>?#/\s]+)/i.exec(html || '');
+    if (m && m[1]) return decodeURIComponent(m[1]).replace(/^[vV]/, '');
+  } catch { /* 忽略，交由上层统一网络错误 */ }
+  return '';
+}
+
+/**
+ * 获取最新 Release 元数据。
+ * 返回 { rel, tag, metaSource }；rel 可能为 null（仅网页兜底拿到 tag）。
+ * 全部通道失败时抛最后一个错误。
+ */
+async function fetchLatestRelease() {
+  const channels = [
+    { kind: 'api', url: LATEST_URL },
+    { kind: 'api-mirror', url: MIRROR_PREFIXES[0] ? MIRROR_PREFIXES[0] + LATEST_URL : '' }
+  ].filter((c) => c.url);
+
+  let lastError = null;
+  for (const ch of channels) {
+    try {
+      const rel = await fetchJson(ch.url, { timeout: 12000 });
+      if (rel && rel.tag_name) return { rel, tag: String(rel.tag_name), metaSource: ch.kind };
+      lastError = new Error('返回数据缺少 tag_name');
+    } catch (e) {
+      lastError = e;
+    }
+  }
+
+  const tag = await fetchLatestTagFromWeb();
+  if (tag) return { rel: null, tag: `v${tag}`, metaSource: 'web' };
+
+  throw lastError || new Error('无法获取最新版本信息');
+}
+
 /**
  * 检查更新。网络不可达时不抛异常，返回 reachable:false，
  * 启动静默检查场景下调用方直接忽略即可。
  */
 async function checkForUpdate(currentVersion) {
-  let rel;
+  let fetched;
   try {
-    rel = await fetchJson(LATEST_URL, { timeout: 12000 });
+    fetched = await fetchLatestRelease();
   } catch (e) {
     return { reachable: false, hasUpdate: false, error: e.message };
   }
 
-  if (!rel || !rel.tag_name) {
+  const { rel, metaSource } = fetched;
+  const tagName = (rel && rel.tag_name) || fetched.tag || '';
+  if (!tagName) {
     return { reachable: true, hasUpdate: false, reason: 'no-release' };
   }
 
-  const latest = String(rel.tag_name).replace(/^[vV]/, '');
+  const latest = String(tagName).replace(/^[vV]/, '');
   const hasUpdate = isNewer(latest, currentVersion);
-  const asset = pickInstallerAsset(rel.assets);
+  const asset = rel ? pickInstallerAsset(rel.assets) : null;
+  const shaAsset = rel ? pickShaAsset(rel.assets, asset && asset.name) : null;
+
+  // 网页兜底没有 assets 列表，按发布命名约定推导英文安装包地址。
+  const fallbackName = `PacketSpy-Setup-${latest}.exe`;
+  const fallbackUrl = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v${latest}/${fallbackName}`;
 
   return {
     reachable: true,
     hasUpdate,
     current: currentVersion,
     latest,
-    tag: rel.tag_name,
-    notes: rel.body || '',
-    htmlUrl: rel.html_url || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`,
-    publishedAt: rel.published_at || '',
+    tag: tagName,
+    metaSource,
+    notes: (rel && rel.body) || '',
+    htmlUrl: (rel && rel.html_url) || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/v${latest}`,
+    publishedAt: (rel && rel.published_at) || '',
     asset: asset
       ? { name: asset.name, url: asset.browser_download_url, size: asset.size || 0 }
+      : { name: fallbackName, url: fallbackUrl, size: 0, inferred: true },
+    shaAsset: shaAsset
+      ? { name: shaAsset.name, url: shaAsset.browser_download_url }
       : null
   };
 }
 
-/** 下载选中的安装包到临时目录。 */
-async function downloadUpdate(info, tempDir, onProgress) {
+/** 解析 SHA256 校验值：优先 .sha256 资产，其次约定的 <exe>.sha256 地址；多通道获取。 */
+async function resolveExpectedSha(info) {
+  const candidates = [];
+  if (info && info.shaAsset && info.shaAsset.url) candidates.push(info.shaAsset.url);
+  if (info && info.asset && info.asset.url) candidates.push(`${info.asset.url}.sha256`);
+
+  for (const official of candidates) {
+    const urls = buildDownloadUrls(official, 'official');
+    for (const url of urls) {
+      try {
+        const text = await fetchText(url, { timeout: 15000 });
+        const m = /([a-f0-9]{64})/i.exec(text || '');
+        if (m) return m[1].toLowerCase();
+      } catch { /* 尝试下一通道 */ }
+    }
+  }
+  return '';
+}
+
+/**
+ * 下载选中的安装包到临时目录，多线路 + 断点续传 + 校验。
+ * @returns {Promise<{path:string,size:number,sourceLabel:string,sourceKind:string}>}
+ */
+async function downloadUpdate(info, tempDir, onProgress, options = {}) {
   if (!info || !info.asset || !info.asset.url) {
     throw new Error('该版本没有可直接下载的 exe 安装包');
   }
   const safeName = (info.asset.name || `PacketSpy-Setup-${info.latest}.exe`)
     .replace(/[\\/:*?"<>|]/g, '_');
   const dest = path.join(tempDir, `packetspy-update-${info.latest}-${safeName}`);
-  await downloadToFile(info.asset.url, dest, { onProgress });
-  return dest;
+
+  const expectedSha = await resolveExpectedSha(info);
+  const urls = buildDownloadUrls(info.asset.url, options.preferSource);
+
+  const result = await downloadWithFailover(urls, dest, {
+    expectedSize: info.asset.size || 0,
+    expectedSha256: expectedSha,
+    onProgress
+  });
+  result.sha256Verified = !!expectedSha;
+  return result;
 }
 
 /**
@@ -116,8 +233,13 @@ function launchSilentInstaller(filePath, options = {}) {
 module.exports = {
   REPO_OWNER,
   REPO_NAME,
+  MIRROR_PREFIXES,
+  LATEST_URL,
   checkForUpdate,
   downloadUpdate,
   launchSilentInstaller,
-  pickInstallerAsset
+  pickInstallerAsset,
+  pickShaAsset,
+  buildDownloadUrls,
+  fetchLatestRelease
 };

@@ -57,6 +57,8 @@ const DEFAULT_SETTINGS = {
   // v0.8.0 更新提醒：用户选择“跳过此版本”的版本号
   updateSkipVersion: '',
   npcapSkipVersion: '',
+  // v0.8.2 上次成功的更新下载线路（mirror/official），下次优先使用
+  updatePreferSource: '',
   appearance: {
     theme: 'dark',
     accent: 'blue',
@@ -714,11 +716,21 @@ ipcMain.handle('app:checkUpdate', async (_e, options) => {
 
 ipcMain.handle('app:downloadUpdate', async (_e, info) => {
   try {
-    const file = await appUpdater.downloadUpdate(info, app.getPath('temp'), (p) => {
-      if (win && !win.isDestroyed()) win.webContents.send('update:progress', p);
-    });
-    bootLog(`应用更新包已下载: ${file}`);
-    return { ok: true, path: file };
+    const result = await appUpdater.downloadUpdate(
+      info,
+      app.getPath('temp'),
+      (p) => {
+        if (win && !win.isDestroyed()) win.webContents.send('update:progress', p);
+      },
+      { preferSource: settings.updatePreferSource || '' }
+    );
+    const file = result.path;
+    if (result.sourceKind && result.sourceKind !== settings.updatePreferSource) {
+      settings.updatePreferSource = result.sourceKind;
+      if (store) store.set({ updatePreferSource: result.sourceKind });
+    }
+    bootLog(`应用更新包已下载: ${file}（线路：${result.sourceLabel}，SHA256校验：${result.sha256Verified ? '是' : '无校验文件'}）`);
+    return { ok: true, path: file, sourceLabel: result.sourceLabel };
   } catch (e) {
     bootLog(`应用更新下载失败: ${e.message}`);
     return { ok: false, message: e.message };

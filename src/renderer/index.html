@@ -414,7 +414,7 @@
                 <div class="sys-item"><span class="k">当前版本</span><span class="v" id="updCurrent">—</span></div>
                 <div class="sys-item"><span class="k">最新版本</span><span class="v" id="updLatest">—</span></div>
               </div>
-              <p class="note" id="updNotes">每次启动自动检查 GitHub 最新 Release；发现新版本可下载后静默安装，也可以跳过该版本或稍后再提醒。</p>
+              <p class="note" id="updNotes">每次启动自动检查 GitHub 最新 Release（直连失败时自动走加速镜像）；下载支持多线路故障转移与断点续传，并按大小 / SHA256 校验。发现新版本可静默安装，也可跳过或稍后提醒。</p>
               <div class="progress-track wide" id="setUpdProgWrap" hidden>
                 <div class="progress-bar" id="setUpdBar"></div>
                 <span class="progress-text" id="setUpdPct">0%</span>

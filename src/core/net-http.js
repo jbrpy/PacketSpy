@@ -1,5 +1,5 @@
 /**
- * net-http.js —— 更新检查专用的极简 HTTPS 客户端
+ * net-http.js —— 更新检查专用的极简 HTTP(S) 客户端
  *
  * 刻意不读取 HTTP_PROXY/HTTPS_PROXY，也不走 Chromium 会话：
  * 更新检查发生在本机 MITM 代理运行期间时，避免请求被自己的根证书拦截；
@@ -7,7 +7,7 @@
  */
 const http = require('http');
 const https = require('https');
-const fs = require('fs');
+const zlib = require('zlib');
 const { URL } = require('url');
 
 const USER_AGENT = 'PacketSpy-Updater';
@@ -31,7 +31,12 @@ function rawRequest(targetUrl, options = {}, redirects = 0) {
         timeout: options.timeout || 15000
       },
       (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        const isRedirect = res.statusCode >= 300 && res.statusCode < 400 && res.headers.location;
+        if (isRedirect && options.followRedirect === false) {
+          resolve(res);
+          return;
+        }
+        if (isRedirect) {
           res.resume();
           if (redirects >= MAX_REDIRECTS) {
             reject(new Error('重定向次数过多'));
@@ -51,16 +56,25 @@ function rawRequest(targetUrl, options = {}, redirects = 0) {
   });
 }
 
+/** 读取完整响应文本，自动解压 gzip/deflate/br（部分镜像会强制压缩）。 */
 async function fetchText(url, options = {}) {
   const res = await rawRequest(url, options);
   if (res.statusCode !== 200) {
     res.resume();
     throw new Error(`HTTP ${res.statusCode}`);
   }
-  res.setEncoding('utf8');
-  let data = '';
-  for await (const chunk of res) data += chunk;
-  return data;
+  const chunks = [];
+  for await (const chunk of res) chunks.push(chunk);
+  let buf = Buffer.concat(chunks);
+  const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+  try {
+    if (enc.includes('gzip')) buf = zlib.gunzipSync(buf);
+    else if (enc.includes('deflate')) buf = zlib.inflateSync(buf);
+    else if (enc.includes('br')) buf = zlib.brotliDecompressSync(buf);
+  } catch {
+    // 解压失败时退回原始字节，交由上层 JSON/正则报错。
+  }
+  return buf.toString('utf8');
 }
 
 async function fetchJson(url, options = {}) {
@@ -72,8 +86,8 @@ async function fetchJson(url, options = {}) {
 }
 
 /**
- * 流式下载到文件。onProgress({ received, total, percent })。
- * 失败时删除半成品文件。
+ * 流式下载到文件（整包下载，失败删除半成品）。
+ * onProgress({ received, total, percent })。
  */
 async function downloadToFile(url, dest, options = {}) {
   const res = await rawRequest(url, options);
@@ -86,10 +100,10 @@ async function downloadToFile(url, dest, options = {}) {
   let lastEmit = 0;
 
   await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(dest);
+    const out = require('fs').createWriteStream(dest);
     const cleanup = (err) => {
       out.close(() => {
-        try { fs.unlinkSync(dest); } catch { /* 忽略 */ }
+        try { require('fs').unlinkSync(dest); } catch { /* 忽略 */ }
         reject(err);
       });
     };
@@ -115,4 +129,4 @@ async function downloadToFile(url, dest, options = {}) {
   return dest;
 }
 
-module.exports = { fetchText, fetchJson, downloadToFile };
+module.exports = { rawRequest, fetchText, fetchJson, downloadToFile };

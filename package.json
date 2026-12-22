@@ -1,7 +1,7 @@
 {
   "name": "packetspy",
   "productName": "截流 PacketSpy",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "截流 PacketSpy —— 本地全协议抓包、HTTPS 解密、拦截、查看与改包工具",
   "main": "src/main/main.js",
   "author": "PacketSpy",

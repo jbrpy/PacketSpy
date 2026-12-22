@@ -1341,9 +1341,19 @@ function showProgress(ids, show) {
 function paintProgress(barIds, textIds, p) {
   const pct = (p && typeof p.percent === 'number') ? p.percent : 0;
   barIds.forEach((id) => { const el = $(id); if (el) el.style.width = `${pct}%`; });
-  const label = p && p.total
-    ? `${pct}% · ${fmtSize(p.received)} / ${fmtSize(p.total)}`
-    : `${pct}%`;
+
+  let label;
+  if (p && p.phase === 'verify') {
+    label = '正在校验安装包完整性…';
+  } else if (p && p.message && p.phase !== 'data') {
+    // 连接 / 断线续传 / 换线路 / 校验等状态提示
+    label = p.message;
+  } else {
+    label = p && p.total
+      ? `${pct}% · ${fmtSize(p.received)} / ${fmtSize(p.total)}`
+      : `${pct}%`;
+    if (p && p.sourceLabel) label += ` · ${p.sourceLabel}`;
+  }
   textIds.forEach((id) => { const el = $(id); if (el) el.textContent = label; });
 }
 
@@ -1358,7 +1368,7 @@ function renderAppUpdate(info, manual) {
     $('updState').className = 'pill warn';
     $('updState').textContent = '检查失败（网络）';
     $('updLatest').textContent = '未知';
-    if (manual) setLog('更新检查失败：无法连接 GitHub，请检查网络或代理后重试。');
+    if (manual) setLog('更新检查失败：GitHub 直连与加速镜像均不可达，请检查网络或代理后重试。');
     return;
   }
 
@@ -1421,8 +1431,8 @@ async function downloadAppUpdate() {
   $('btnUpdDownload2').hidden = true;
   $('appUpdateProgWrap').hidden = false;
   $('setUpdProgWrap').hidden = false;
-  paintProgress(['appUpdateBar', 'setUpdBar'], ['appUpdatePct', 'setUpdPct'], { percent: 0 });
-  setLog('开始下载新版本安装包…');
+  paintProgress(['appUpdateBar', 'setUpdBar'], ['appUpdatePct', 'setUpdPct'], { percent: 0, phase: 'connect', message: '正在选择最快下载线路…' });
+  setLog('开始下载新版本安装包（镜像 / 官方多线路，断线自动续传）…');
   const r = await window.api.downloadAppUpdate(updUi.info);
   updUi.busy = false;
   if (r && r.ok) {
