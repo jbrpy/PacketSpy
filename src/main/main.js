@@ -743,10 +743,12 @@ ipcMain.handle('app:installUpdate', async (_e, filePath) => {
     bootLog(`准备静默安装更新: ${filePath}`);
     // 先还原系统代理 / 停止抓包子进程，再启动 NSIS 静默安装并退出，避免占用与断网残留。
     await shutdown();
-    // 装回当前 exe 所在目录（打包后即安装根目录）；开发态不传 /D，交给安装器默认行为。
-    const installDir = app.isPackaged ? path.dirname(app.getPath('exe')) : '';
+    // 安装目录优先级：当前运行 exe 目录（上一代路径）-> 卸载注册表 -> 默认 C:\Program Files\packetspy。
+    const currentExeDir = app.isPackaged ? path.dirname(app.getPath('exe')) : '';
+    const resolvedDir = await appUpdater.resolveInstallDir({ currentExeDir });
+    const installDir = resolvedDir.dir;
     const pid = appUpdater.launchSilentInstaller(filePath, { installDir });
-    bootLog(`静默安装器已启动 pid=${pid} dir=${installDir || '(默认)'}，本进程即将退出`);
+    bootLog(`静默安装器已启动 pid=${pid} dir=${installDir}（目录来源 ${resolvedDir.source}），本进程即将退出`);
     setTimeout(() => app.exit(0), 800);
     return { ok: true };
   } catch (e) {

@@ -10,7 +10,8 @@
  *  - 只负责“检测 / 选包 / 下载 / 启动安装器”，退出前还原代理由 main.js shutdown() 处理。
  */
 const path = require('path');
-const { spawn } = require('child_process');
+const fs = require('fs');
+const { spawn, execFile } = require('child_process');
 const { fetchJson, fetchText } = require('./net-http');
 const { downloadWithFailover } = require('./download-manager');
 const { isNewer } = require('./version-utils');
@@ -193,6 +194,116 @@ async function downloadUpdate(info, tempDir, onProgress, options = {}) {
 }
 
 /**
+ * 默认安装目录：探测不到上一代路径时使用（用户明确指定）。
+ * 该目录位于 Program Files，启动安装器时会触发一次 UAC 提权。
+ */
+const DEFAULT_INSTALL_DIR = 'C:\\Program Files\\packetspy';
+
+/**
+ * 从注册表风格的路径字符串中提取安装目录。
+ * 兼容：
+ *   "C:\Program Files\packetspy\截流 PacketSpy.exe",0   （DisplayIcon，带图标索引）
+ *   "C:\Program Files\packetspy\Uninstall xxx.exe" /allusers（UninstallString，带参数）
+ *   C:\Program Files\packetspy\                          （InstallLocation 目录）
+ */
+function dirFromPathLike(value) {
+  if (!value) return '';
+  let s = String(value).trim();
+
+  // 去掉结尾的图标索引 “,0”
+  s = s.replace(/,\s*\d+\s*$/, '');
+
+  // 优先取引号内的可执行文件路径
+  const quoted = /^"([^"]+?\.(?:exe|dll))"/i.exec(s);
+  if (quoted) {
+    s = quoted[1];
+  } else {
+    // 无引号时截断到第一个 .exe，去掉后面的启动参数
+    const exe = /^(.*?\.exe)/i.exec(s);
+    if (exe) s = exe[1];
+  }
+
+  // 指向文件则取目录；否则本身就是目录（InstallLocation）
+  const looksLikeFile = /\.[a-z0-9]{1,5}$/i.test(path.basename(s));
+  let dir = looksLikeFile ? path.dirname(s) : s;
+  dir = dir.replace(/[\\/]+$/, '');
+
+  return path.isAbsolute(dir) ? dir : '';
+}
+
+/**
+ * 从卸载注册表项解析上一代安装目录。
+ * electron-builder NSIS 常把 InstallLocation 留空，因此依次尝试
+ * InstallLocation / DisplayIcon / UninstallString。
+ * 仅用 ASCII 关键字 PacketSpy 匹配，避免中文注册表输出编码问题；
+ * 最终目录取到的是 ...\packetspy（ASCII），不受中文 exe 名影响。
+ */
+function findInstallDirFromRegistry() {
+  return new Promise((resolve) => {
+    const ps = [
+      "$ErrorActionPreference='SilentlyContinue';",
+      "$roots=@(",
+      "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',",
+      "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',",
+      "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
+      ");",
+      "Get-ItemProperty $roots |",
+      " Where-Object { $_.DisplayName -match 'PacketSpy' } |",
+      " Select-Object -First 1 InstallLocation,DisplayIcon,UninstallString |",
+      " ConvertTo-Json -Compress"
+    ].join(' ');
+
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps],
+      { timeout: 10000, windowsHide: true, maxBuffer: 1024 * 256 },
+      (err, stdout) => {
+        if (err || !stdout || !stdout.trim()) return resolve('');
+        let obj;
+        try {
+          obj = JSON.parse(stdout.trim());
+        } catch {
+          return resolve('');
+        }
+        if (Array.isArray(obj)) obj = obj[0];
+        if (!obj) return resolve('');
+
+        const candidates = [
+          dirFromPathLike(obj.InstallLocation),
+          dirFromPathLike(obj.DisplayIcon),
+          dirFromPathLike(obj.UninstallString)
+        ].filter(Boolean);
+
+        // 优先返回真实存在的目录；否则返回第一个合法绝对路径（NSIS 会重建目录）。
+        const existing = candidates.find((d) => {
+          try { return fs.existsSync(d); } catch { return false; }
+        });
+        resolve(existing || candidates[0] || '');
+      }
+    );
+  });
+}
+
+/**
+ * 解析更新静默安装目录，优先级：
+ *   1. 当前运行 exe 所在目录（上一代真实安装路径，最权威）；
+ *   2. 卸载注册表中的 InstallLocation / DisplayIcon / UninstallString；
+ *   3. 固定默认目录 C:\Program Files\packetspy。
+ * 返回 { dir, source }，source ∈ current-exe | registry | default。
+ */
+async function resolveInstallDir(options = {}) {
+  const current = String(options.currentExeDir || '').trim().replace(/[\\/]+$/, '');
+  if (current && path.isAbsolute(current)) {
+    return { dir: current, source: 'current-exe' };
+  }
+
+  const fromRegistry = await findInstallDirFromRegistry().catch(() => '');
+  if (fromRegistry) return { dir: fromRegistry, source: 'registry' };
+
+  return { dir: DEFAULT_INSTALL_DIR, source: 'default' };
+}
+
+/**
  * 以 NSIS 静默参数 /S 启动安装器（electron-builder NSIS 原生支持）。
  *
  * 安装目录：
@@ -238,6 +349,10 @@ module.exports = {
   checkForUpdate,
   downloadUpdate,
   launchSilentInstaller,
+  resolveInstallDir,
+  findInstallDirFromRegistry,
+  dirFromPathLike,
+  DEFAULT_INSTALL_DIR,
   pickInstallerAsset,
   pickShaAsset,
   buildDownloadUrls,
