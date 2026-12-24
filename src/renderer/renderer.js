@@ -1381,17 +1381,33 @@ function renderAppUpdate(info, manual) {
 
   if (has && !skipped) {
     $('updState').className = 'pill warn';
-    $('updState').textContent = `可更新到 v${info.latest}`;
     const size = info.asset ? ` · 安装包 ${fmtSize(info.asset.size)}` : '';
     const notes = String(info.notes || '').replace(/[#*`>-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
-    $('appUpdateTitle').textContent = `发现新版本 v${info.latest}`;
-    $('appUpdateSub').textContent = `${notes || '点击下载并静默安装。'}${size}`;
     $('appUpdateBanner').hidden = updUi.snoozed;
     $('btnUpdDownload').hidden = false;
     $('btnUpdInstall').hidden = true;
     $('appUpdateProgWrap').hidden = true;
     $('setUpdProgWrap').hidden = true;
-    $('updNotes').textContent = notes || '发现新版本，可下载后静默安装，也可跳过或稍后提醒。';
+
+    if (info.revision) {
+      // 版本号相同但安装指纹与最新发布不一致：同版本补丁 / 重新打包。
+      const diffText = info.manifestDiffCount
+        ? `${info.manifestDiffCount} 个程序文件与官方最新清单不一致`
+        : '安装文件哈希与官方清单不一致';
+      $('updState').textContent = '发现同版本修订包';
+      $('appUpdateTitle').textContent = `v${info.latest} 修订更新`;
+      $('appUpdateSub').textContent = `版本号相同，但${diffText}，通常是同一版本推送了补丁或重新打包，建议重新下载覆盖安装。${size}`;
+      $('updNotes').textContent = `当前版本号虽为 v${info.latest}，但安装指纹与官方最新发布不一致（可能在同一版本上发布了补丁）。可下载后静默覆盖安装，也可稍后处理。`;
+      $('btnUpdDownload').textContent = '重新下载并安装';
+      $('btnUpdDownload2').textContent = '重新下载并安装';
+    } else {
+      $('updState').textContent = `可更新到 v${info.latest}`;
+      $('appUpdateTitle').textContent = `发现新版本 v${info.latest}`;
+      $('appUpdateSub').textContent = `${notes || '点击下载并静默安装。'}${size}`;
+      $('updNotes').textContent = notes || '发现新版本，可下载后静默安装，也可跳过或稍后提醒。';
+      $('btnUpdDownload').textContent = '下载并安装';
+      $('btnUpdDownload2').textContent = '下载并安装';
+    }
   } else if (has && skipped) {
     $('updState').className = 'pill';
     $('updState').textContent = `已跳过 v${info.latest}`;

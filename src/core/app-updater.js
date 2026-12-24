@@ -14,6 +14,7 @@ const fs = require('fs');
 const { spawn, execFile } = require('child_process');
 const { fetchJson, fetchText } = require('./net-http');
 const { downloadWithFailover } = require('./download-manager');
+const { verifyManifest } = require('./install-fingerprint');
 const { isNewer } = require('./version-utils');
 
 const REPO_OWNER = 'jbrpy';
@@ -104,11 +105,32 @@ async function fetchLatestRelease() {
   throw lastError || new Error('无法获取最新版本信息');
 }
 
+function pickManifestAsset(assets) {
+  const list = Array.isArray(assets) ? assets : [];
+  return list.find((a) => a && /^installed-manifest.*\.json$/i.test(a.name || '')) || null;
+}
+
+/** 多通道下载安装指纹清单（官方 + 镜像），失败返回 null（不影响常规更新判断）。 */
+async function fetchInstallManifest(manifestUrl) {
+  if (!manifestUrl) return null;
+  const urls = buildDownloadUrls(manifestUrl, 'official');
+  for (const url of urls) {
+    try {
+      const m = await fetchJson(url, { timeout: 15000 });
+      if (m && m.files && typeof m.files === 'object') return m;
+    } catch { /* 尝试下一通道 */ }
+  }
+  return null;
+}
+
 /**
  * 检查更新。网络不可达时不抛异常，返回 reachable:false，
  * 启动静默检查场景下调用方直接忽略即可。
+ *
+ * options.resourcesDir：打包后传入 process.resourcesPath，
+ * 用于“版本号相同但同版本被重新打包/打补丁”的文件指纹比对。
  */
-async function checkForUpdate(currentVersion) {
+async function checkForUpdate(currentVersion, options = {}) {
   let fetched;
   try {
     fetched = await fetchLatestRelease();
@@ -123,15 +145,18 @@ async function checkForUpdate(currentVersion) {
   }
 
   const latest = String(tagName).replace(/^[vV]/, '');
-  const hasUpdate = isNewer(latest, currentVersion);
+  const versionNewer = isNewer(latest, currentVersion);
+  let hasUpdate = versionNewer;
   const asset = rel ? pickInstallerAsset(rel.assets) : null;
   const shaAsset = rel ? pickShaAsset(rel.assets, asset && asset.name) : null;
+  const manifestAsset = rel ? pickManifestAsset(rel.assets) : null;
 
   // 网页兜底没有 assets 列表，按发布命名约定推导英文安装包地址。
   const fallbackName = `PacketSpy-Setup-${latest}.exe`;
   const fallbackUrl = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v${latest}/${fallbackName}`;
+  const installerUrl = asset ? asset.browser_download_url : fallbackUrl;
 
-  return {
+  const result = {
     reachable: true,
     hasUpdate,
     current: currentVersion,
@@ -142,12 +167,45 @@ async function checkForUpdate(currentVersion) {
     htmlUrl: (rel && rel.html_url) || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/v${latest}`,
     publishedAt: (rel && rel.published_at) || '',
     asset: asset
-      ? { name: asset.name, url: asset.browser_download_url, size: asset.size || 0 }
+      ? { name: asset.name, url: installerUrl, size: asset.size || 0 }
       : { name: fallbackName, url: fallbackUrl, size: 0, inferred: true },
     shaAsset: shaAsset
       ? { name: shaAsset.name, url: shaAsset.browser_download_url }
-      : null
+      : null,
+    manifestAsset: manifestAsset
+      ? { name: manifestAsset.name, url: manifestAsset.browser_download_url }
+      : null,
+    // 同版本修订包（哈希不一致）检测结果
+    revision: false,
+    manifestChecked: false,
+    manifestDiffCount: 0,
+    manifestMismatch: []
   };
+
+  // 版本号相同（无新版本）且提供了安装目录时，用文件指纹识别同版本补丁/重打包。
+  const sameVersion = String(currentVersion || '').replace(/^[vV]/, '') === latest;
+  if (!versionNewer && sameVersion && options.resourcesDir) {
+    try {
+      const manifestUrl =
+        (manifestAsset && manifestAsset.browser_download_url) ||
+        `${installerUrl.replace(/\/[^/]*\.exe$/i, '')}/installed-manifest.json`;
+      const manifest = await fetchInstallManifest(manifestUrl);
+      if (manifest && (!manifest.version || manifest.version === latest)) {
+        const diff = await verifyManifest(options.resourcesDir, manifest);
+        result.manifestChecked = true;
+        result.manifestDiffCount = diff.different;
+        result.manifestMismatch = [...diff.mismatched, ...diff.missing].slice(0, 10);
+        if (diff.different > 0) {
+          result.revision = true;
+          result.hasUpdate = true;
+        }
+      }
+    } catch {
+      // 指纹校验失败（文件占用/权限/清单缺失）不阻断常规更新判断。
+    }
+  }
+
+  return result;
 }
 
 /** 解析 SHA256 校验值：优先 .sha256 资产，其次约定的 <exe>.sha256 地址；多通道获取。 */
@@ -355,6 +413,8 @@ module.exports = {
   DEFAULT_INSTALL_DIR,
   pickInstallerAsset,
   pickShaAsset,
+  pickManifestAsset,
   buildDownloadUrls,
-  fetchLatestRelease
+  fetchLatestRelease,
+  fetchInstallManifest
 };

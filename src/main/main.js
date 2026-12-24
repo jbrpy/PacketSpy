@@ -707,8 +707,11 @@ ipcMain.handle('npcap:skipVersion', (_e, version) => {
 
 ipcMain.handle('app:checkUpdate', async (_e, options) => {
   const force = !!(options && options.force);
-  const info = await appUpdater.checkForUpdate(APP_VERSION);
-  if (info.hasUpdate && !force && settings.updateSkipVersion === info.latest) {
+  // process.resourcesPath 指向安装目录下的 resources，用于同版本补丁指纹比对。
+  const resourcesDir = app.isPackaged ? process.resourcesPath : '';
+  const info = await appUpdater.checkForUpdate(APP_VERSION, { resourcesDir });
+  // 同版本修订包（哈希变化）不受此前“跳过该版本”影响：补丁内容已不同，应重新提醒。
+  if (info.hasUpdate && !force && !info.revision && settings.updateSkipVersion === info.latest) {
     info.skipped = true;
   }
   return info;
