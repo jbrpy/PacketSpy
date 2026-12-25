@@ -243,14 +243,19 @@ app.whenReady().then(() => {
     certs.ensureRootCa();
     buildEngine(settings.port);
 
-    systemProxy = new SystemProxy(dataDir);
+    systemProxy = new SystemProxy(dataDir, { port: settings.port });
     // 上次被强杀/断电可能留下指向本地的系统代理，启动时自愈，避免“打不开网页”。
     proxyRecovery = systemProxy.recoverStale(settings.port)
       .then((r) => {
-        if (r && r.recovered) bootLog('检测到上次异常退出残留的系统代理，已自动还原');
+        if (r && r.recovered) {
+          bootLog(`检测到异常退出/污染残留的系统代理，已自动还原 reason=${r.reason} source=${r.source || '-'} verified=${r.verified}`);
+        } else {
+          bootLog(`启动代理自检无需还原: ${r && r.reason}`);
+        }
         return r;
       })
       .catch((e) => { bootLog(`启动代理自愈失败: ${e.message}`); return { recovered: false }; });
+    systemProxy.recoveryPromise = proxyRecovery;
     // 网卡采集运行在独立子进程：wpcap/koffi 原生崩溃只结束采集进程，不拖垮主程序与代理。
     sniffer = new SnifferClient();
     sniffer.on('packet', (p) => queuePacketBatch(p));
@@ -321,18 +326,23 @@ async function shutdown() {
   const tasks = [
     Promise.resolve().then(() => { if (proxy) proxy.stop(); }).catch((e) => bootLog(`停止代理异常: ${e.message}`)),
     Promise.resolve().then(() => { if (sniffer) return sniffer.dispose ? sniffer.dispose() : sniffer.stop(); }).catch((e) => bootLog(`停止抓包异常: ${e.message}`)),
-    Promise.resolve().then(() => { if (systemProxy) return systemProxy.restore(); }).catch((e) => bootLog(`还原代理异常: ${e.message}`))
+    Promise.resolve().then(async () => {
+      if (!systemProxy) return;
+      const r = await systemProxy.restore();
+      if (r && r.restored === false) bootLog(`shutdown 代理还原跳过: ${r.reason}`);
+      else if (r) bootLog(`shutdown 代理还原完成 source=${r.source} verified=${r.verified}`);
+    }).catch((e) => bootLog(`还原代理异常: ${e.message}`))
   ];
   let timer = null;
   const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 6000); });
   await Promise.race([Promise.all(tasks), timeout]);
   if (timer) clearTimeout(timer);
-  // 若异步还原因超时/reg 卡住未删掉备份，这里用同步方式再兜底一次，
-  // 保证 app.exit 前系统代理注册表一定已还原（避免退出后无法上网）。
+  // 同步兜底：不再以“备份文件仍存在”为前提（异步还原可能已删文件但注册表没写全，
+  // 或只剩长期基线/孤儿残留）。restoreSync 内部幂等判断，无需还原时会直接跳过。
   try {
-    if (systemProxy && fs.existsSync(systemProxy.backupFile)) {
-      systemProxy.restoreSync();
-      bootLog('shutdown 同步兜底还原系统代理完成');
+    if (systemProxy) {
+      const sr = systemProxy.restoreSync();
+      if (sr && sr.acted) bootLog(`shutdown 同步兜底还原系统代理完成 source=${sr.source}`);
     }
   } catch (e) { bootLog(`同步还原代理异常: ${e.message}`); }
   // 停止网卡数据面子进程（若启用），驱动句柄与过滤器随即回收。
@@ -528,6 +538,8 @@ ipcMain.handle('proxy:start', async (_e, port) => {
   }
   // 系统代理写入 + WinINET 广播可能耗时数秒，放到后台执行，不阻塞界面进入“运行中”。
   if (settings.autoSystemProxy) {
+    // 若启动自愈仍在读写同一注册表项，先等它结束，避免“刚清理又被接管”的竞争。
+    if (proxyRecovery) { try { await proxyRecovery; } catch { /* 忽略 */ } }
     systemProxy
       .enable('127.0.0.1', settings.port, { captureAll: !!settings.captureAll })
       .then(() => bootLog('系统代理已指向 127.0.0.1:' + settings.port))
@@ -541,15 +553,31 @@ ipcMain.handle('proxy:start', async (_e, port) => {
 ipcMain.handle('proxy:stop', async () => {
   bootLog('IPC proxy:stop');
   try { if (proxy) proxy.stop(); } catch (e) { bootLog(`proxy.stop 异常: ${e.message}`); }
-  await systemProxy.restore().catch((err) => bootLog(`还原系统代理失败: ${err.message}`));
+  try {
+    const r = await systemProxy.restore();
+    if (r && r.restored === false) bootLog(`IPC proxy:stop 代理还原跳过: ${r.reason}`);
+    else if (r) bootLog(`IPC proxy:stop 代理已还原 source=${r.source} verified=${r.verified}`);
+  } catch (err) { bootLog(`还原系统代理失败: ${err.message}`); }
   let sysStatus = null;
   try { sysStatus = await systemProxy.status(); } catch { /* 忽略 */ }
   return { running: false, port: settings.port, systemProxy: sysStatus };
 });
 
 ipcMain.handle('proxy:restore', async () => {
-  await systemProxy.restore().catch(() => { /* 忽略 */ });
-  return systemProxy.status();
+  let restoreResult = null;
+  try {
+    restoreResult = await systemProxy.forceRestore();
+    if (restoreResult && restoreResult.restored) {
+      bootLog(`手动还原系统代理完成 source=${restoreResult.source} verified=${restoreResult.verified}`);
+    } else {
+      bootLog(`手动还原系统代理未写入: ${restoreResult && restoreResult.reason}`);
+    }
+  } catch (err) {
+    bootLog(`手动还原系统代理异常: ${err.message}`);
+    restoreResult = { restored: false, error: err.message };
+  }
+  const sysStatus = await systemProxy.status().catch(() => ({}));
+  return { ...sysStatus, restoreResult };
 });
 
 ipcMain.handle('proxy:systemStatus', () => systemProxy.status());

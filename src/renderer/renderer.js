@@ -1285,9 +1285,22 @@ $('btnProxySave').addEventListener('click', async () => {
   setLog('代理设置已保存');
 });
 $('btnProxyRestore').addEventListener('click', async () => {
-  await window.api.restoreSystemProxy();
+  const r = await window.api.restoreSystemProxy();
   refreshSys();
-  setLog('系统代理已还原');
+  const rr = r && r.restoreResult;
+  if (rr && rr.restored === false) {
+    if (rr.reason === 'external-managed') {
+      setLog('当前系统代理由其他代理软件管理，未覆盖；开始捕获时 PacketSpy 会临时接管并在停止后还原。');
+    } else {
+      setLog('没有发现 PacketSpy 代理残留或可还原的备份，系统代理无需还原。');
+    }
+  } else if (rr && rr.restored) {
+    if (rr.source === 'safe-clean') setLog('已清理 PacketSpy 残留代理地址并关闭系统代理。');
+    else if (rr.source === 'original') setLog('已按最近一次记录的原始配置还原系统代理。');
+    else setLog('系统代理已还原。');
+  } else {
+    setLog('系统代理已还原');
+  }
 });
 $('btnProxyRefresh').addEventListener('click', refreshSys);
 
@@ -2064,7 +2077,12 @@ if (window.api.onWdCrashed) window.api.onWdCrashed(() => {
       refreshWd().catch(() => {});
     }
     if (info.proxyRecovery && info.proxyRecovery.recovered) {
-      setLog('检测到上次程序异常退出后系统代理未还原，已自动恢复你原来的代理设置。');
+      const reason = info.proxyRecovery.reason;
+      if (reason === 'orphan-residue' || info.proxyRecovery.source === 'safe-clean') {
+        setLog('检测到上次异常退出后残留的本地代理地址，已清理并恢复系统代理设置。');
+      } else {
+        setLog('检测到上次程序异常退出后系统代理未还原，已自动恢复你原来的代理设置。');
+      }
     } else {
       setLog('就绪：点“开始捕获”同时启动代理解密与 wpcap 网卡采集');
     }
