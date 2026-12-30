@@ -373,6 +373,40 @@ function showPacketTabs() {
   $('packetTabs').hidden = false;
 }
 
+// ------------------------------------------------------------ 抓包来源标签（代理 / 网卡）
+const HTTP_EMPTY_DETAIL = '<div class="placeholder">选择左侧 HTTP 会话查看解密后的请求与响应<br>拦截中的请求可双击或右键“修改并放行”在 IDE 中打开</div>';
+const PACKET_EMPTY_DETAIL = '<div class="placeholder">选择左侧网卡报文查看十六进制转储<br>网卡层为被动镜像；HTTPS 明文改包请使用代理抓包的断点</div>';
+
+function setCaptureSource(src) {
+  const source = src === 'packet' ? 'packet' : 'http';
+  document.body.dataset.source = source;
+  document.querySelectorAll('#sourceTabs .source-tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.source === source);
+  });
+
+  // 小窗模式下列表与详情是互斥页面，切来源只换列表，不主动跳进详情。
+  if (document.body.classList.contains('compact-mode')) return;
+
+  if (source === 'http') {
+    if (state.selectedSession) {
+      selectSession(state.selectedSession);
+    } else {
+      showHttpTabs();
+      $('detailBody').innerHTML = HTTP_EMPTY_DETAIL;
+    }
+  } else if (state.selectedPacket) {
+    selectPacket(state.selectedPacket);
+  } else {
+    showPacketTabs();
+    $('detailBody').innerHTML = PACKET_EMPTY_DETAIL;
+  }
+}
+
+$('sourceTabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('.source-tab');
+  if (btn) setCaptureSource(btn.dataset.source);
+});
+
 async function selectSession(id) {
   state.selectedSession = id;
   state.selectedPacket = null;
@@ -467,21 +501,18 @@ function parseHeaders(text) {
   }).filter(Boolean);
 }
 
+// v1.0.0：旧的内嵌修改弹窗已被独立 IDE 窗口取代。所有手动入口（双击、右键
+// “修改并放行”、重新编辑按钮、待处理计数）都打开分离的 IDE 窗口；拦截事件
+// 本身仍不自动弹窗，由用户自行打开。
 function openEditor(id) {
-  const pend = state.pending.get(id);
-  if (!pend) return;
-  const { stage, snapshot: d } = pend;
-  state.editingId = id;
-  state.editingStage = stage;
-  $('editorTitle').textContent = stage === 'request' ? '修改请求后放行' : '修改响应后放行';
-  $('editorUrl').textContent = `${d.method || ''} ${d.url || ''}`;
-  $('statusField').hidden = stage !== 'response';
-  $('editorStatus').value = d.statusCode || 200;
-  $('headersLabel').textContent = stage === 'request' ? '请求头（每行 Key: Value）' : '响应头（每行 Key: Value）';
-  $('bodyLabel').textContent = stage === 'request' ? '请求体' : '响应体';
-  $('editorHeaders').value = headersToText(stage === 'request' ? d.reqHeaders : d.resHeaders);
-  $('editorBody').value = stage === 'request' ? (d.reqBodyText || '') : (d.resBodyText || '');
-  $('editorModal').hidden = false;
+  if (!id) return;
+  try {
+    if (window.api && typeof window.api.openIde === 'function') {
+      window.api.openIde(id);
+    }
+  } catch (e) {
+    try { setLog(`打开 IDE 编辑器失败：${e.message || e}`); } catch { /* 忽略 */ }
+  }
 }
 function closeEditorOnly() {
   $('editorModal').hidden = true;
@@ -822,10 +853,8 @@ $('btnEditDrop').addEventListener('click', () => resolveEditor('drop'));
 $('btnEditPause').addEventListener('click', pauseInterception);
 $('btnEditClose').addEventListener('click', closeEditorOnly);
 
-$('interceptQueue').addEventListener('change', () => {
-  const id = $('interceptQueue').value;
-  if (id && state.pending.has(id)) openEditor(id);
-});
+// 切换拦截队列下拉只改变主窗口选中项，不自动弹出 IDE；用户通过“修改”按钮、
+// 双击会话行或右键菜单显式打开编辑器。
 $('btnReopenEditor').addEventListener('click', () => {
   const id = currentPendingId();
   if (id) openEditor(id);

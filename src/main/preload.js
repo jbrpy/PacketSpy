@@ -29,6 +29,15 @@ contextBridge.exposeInMainWorld('api', {
   clearSessions: () => ipcRenderer.invoke('session:clear'),
   resolveIntercept: (id, decision) => ipcRenderer.invoke('intercept:resolve', id, decision),
 
+  // 独立 IDE 报文编辑器
+  openIde: (id) => ipcRenderer.invoke('ide:open', { id }),
+  ideContext: (id) => ipcRenderer.invoke('ide:context', id),
+  ideResolve: (payload) => ipcRenderer.invoke('ide:resolve', payload),
+
+  // IDE 内 AI 助手（流式）
+  aiChat: (req) => ipcRenderer.send('ai:chat', req),
+  aiCancel: (requestId) => ipcRenderer.send('ai:cancel', requestId),
+
   // Npcap / dumpcap
   engineStatus: () => ipcRenderer.invoke('engine:status'),
   engineDownload: () => ipcRenderer.invoke('engine:openDownload'),
@@ -84,6 +93,28 @@ contextBridge.exposeInMainWorld('api', {
   onSession: (cb) => ipcRenderer.on('session-updated', (_e, s) => cb(s)),
   onIntercept: (cb) => ipcRenderer.on('intercept', (_e, d) => cb(d)),
   onInterceptDone: (cb) => ipcRenderer.on('intercept:done', (_e, d) => cb(d)),
+  onIdeInterceptDone: (cb) => {
+    const h = (_e, d) => { try { cb(d); } catch { /* 忽略 */ } };
+    ipcRenderer.on('intercept:done', h);
+    return () => ipcRenderer.removeListener('intercept:done', h);
+  },
+
+  // AI 流式回推（按 requestId 过滤由调用方处理）
+  onAiChunk: (cb) => {
+    const h = (_e, d) => { try { cb(d); } catch { /* 忽略 */ } };
+    ipcRenderer.on('ai:chunk', h);
+    return () => ipcRenderer.removeListener('ai:chunk', h);
+  },
+  onAiDone: (cb) => {
+    const h = (_e, d) => { try { cb(d); } catch { /* 忽略 */ } };
+    ipcRenderer.on('ai:done', h);
+    return () => ipcRenderer.removeListener('ai:done', h);
+  },
+  onAiError: (cb) => {
+    const h = (_e, d) => { try { cb(d); } catch { /* 忽略 */ } };
+    ipcRenderer.on('ai:error', h);
+    return () => ipcRenderer.removeListener('ai:error', h);
+  },
   onLog: (cb) => ipcRenderer.on('log', (_e, t) => cb(t)),
   onSnifferPacket: (cb) => ipcRenderer.on('sniffer:packet', (_e, p) => cb(p)),
   onSnifferPackets: (cb) => ipcRenderer.on('sniffer:packets', (_e, arr) => cb(arr)),

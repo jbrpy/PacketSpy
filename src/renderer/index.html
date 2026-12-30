@@ -6,7 +6,7 @@
   <title>截流 PacketSpy</title>
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body data-source="http">
   <div class="app">
     <!-- ============ 侧边导航 ============ -->
     <aside class="sidebar">
@@ -147,9 +147,17 @@
           </div>
         </div>
 
-        <!-- 同一工作区：左侧上下分栏（HTTP + 网卡），右侧共用详情 -->
+        <!-- 同一工作区：左侧“代理抓包 / 网卡抓包”标签二选一，右侧共用详情 -->
         <div class="workspace">
           <div class="list-split" id="listSplit">
+            <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="抓包来源">
+              <button type="button" class="source-tab active" data-source="http" id="srcTabHttp" role="tab">
+                <span class="st-ico">⇄</span>代理抓包
+              </button>
+              <button type="button" class="source-tab" data-source="packet" id="srcTabPacket" role="tab">
+                <span class="st-ico">⬢</span>网卡抓包
+              </button>
+            </div>
             <!-- HTTP 面板 -->
             <div class="split-pane" id="httpPane">
               <div class="pane-head">

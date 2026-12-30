@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <title>PacketSpy IDE · 报文编辑器</title>
+  <link rel="stylesheet" href="vendor/codemirror/codemirror.css" />
+  <link rel="stylesheet" href="ide.css" />
+</head>
+<body>
+  <div class="ide">
+    <!-- 顶部标题 / 报文定位 -->
+    <header class="titlebar">
+      <div class="tb-group">
+        <span class="brand-dot"></span>
+        <span class="tb-title">PacketSpy IDE</span>
+        <span id="stageBadge" class="badge badge-request">请求断点</span>
+        <span id="countdown" class="countdown" hidden></span>
+        <span id="doneBadge" class="badge badge-done" hidden></span>
+      </div>
+      <div class="tb-group tb-target">
+        <span id="targetLine" class="target-text" title=""></span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- 编辑列 -->
+      <section class="editor-col">
+        <div class="tabbar">
+          <button class="tab active" data-tab="request" id="tabRequest">请求报文</button>
+          <button class="tab" data-tab="response" id="tabResponse">响应报文</button>
+          <div class="tab-spacer"></div>
+          <span id="dirtyHint" class="dirty-hint" hidden>● 已修改</span>
+          <button class="tool-btn" id="btnFormatJson" title="把报文体中的 JSON 美化缩进">美化 JSON</button>
+          <button class="tool-btn" id="btnCopy" title="复制当前报文">复制</button>
+        </div>
+
+        <div class="editor-wrap">
+          <textarea id="packetEditor"></textarea>
+          <div id="emptyState" class="empty-state" hidden>
+            <div class="empty-icon">✉</div>
+            <div id="emptyTitle">暂无可编辑的报文</div>
+            <div id="emptySub">该阶段报文尚未产生，或会话已经结束。</div>
+          </div>
+        </div>
+
+        <!-- 裁决操作条：仅挂起拦截时可用 -->
+        <div class="actionbar" id="actionbar">
+          <div class="ab-group">
+            <button class="btn btn-danger" id="btnDrop">丢弃</button>
+            <button class="btn" id="btnForward">原样放行</button>
+            <button class="btn btn-primary" id="btnModify">
+              修改后放行 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>
+            </button>
+          </div>
+          <div class="ab-group ab-right">
+            <span class="ab-tip" id="abTip">超时未操作将自动放行</span>
+          </div>
+        </div>
+        <div class="viewbar" id="viewbar" hidden>
+          <span class="ab-tip" id="viewTip">历史会话只读。需要改包请在抓包页对挂起的请求使用“修改并放行”。</span>
+        </div>
+      </section>
+
+      <!-- AI 助手侧栏 -->
+      <aside class="ai-col" id="aiCol">
+        <div class="ai-header">
+          <div class="ai-title">
+            <span class="ai-spark">AI</span>
+            <span>改包助手</span>
+          </div>
+          <div class="ai-tools">
+            <button class="icon-btn" id="btnAiSettings" title="模型服务设置">⚙</button>
+            <button class="icon-btn" id="btnAiCollapse" title="收起侧栏">⟩</button>
+          </div>
+        </div>
+
+        <div class="ai-settings" id="aiSettings" hidden>
+          <label class="field">
+            <span>接口地址（OpenAI 兼容 Base URL）</span>
+            <input id="aiBaseUrl" type="text" spellcheck="false"
+                   placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1" />
+          </label>
+          <label class="field">
+            <span>API Key</span>
+            <input id="aiApiKey" type="password" spellcheck="false" placeholder="云端密钥；本地模型可留空" />
+          </label>
+          <label class="field">
+            <span>模型名称</span>
+            <input id="aiModel" type="text" spellcheck="false" placeholder="deepseek-chat / qwen2.5:7b / gpt-4o-mini" />
+          </label>
+          <div class="preset-row">
+            <button class="chip" data-preset="deepseek">DeepSeek</button>
+            <button class="chip" data-preset="ollama">本地 Ollama</button>
+            <button class="chip" data-preset="openai">OpenAI</button>
+          </div>
+          <div class="settings-actions">
+            <button class="btn btn-small btn-primary" id="btnAiSave">保存设置</button>
+            <span class="save-msg" id="aiSaveMsg"></span>
+          </div>
+        </div>
+
+        <div class="ai-messages" id="aiMessages">
+          <div class="msg msg-assistant">
+            <div class="msg-role">助手</div>
+            <div class="msg-body">
+              你好，我可以解释当前报文、检查头部，并按你的要求生成修改后的完整报文。
+              生成结果可点击“应用到编辑器”，确认后再由你放行。
+            </div>
+          </div>
+        </div>
+
+        <div class="ai-quick">
+          <button class="chip" data-q="explain">解释这个包</button>
+          <button class="chip" data-q="headers">检查头部</button>
+          <button class="chip" data-q="modify">按我的要求改</button>
+        </div>
+
+        <div class="ai-input">
+          <textarea id="aiInput" rows="3" placeholder="输入修改要求，例如：把请求体 page 改为 2，并加上 X-Debug: 1"></textarea>
+          <div class="ai-send-row">
+            <button class="btn btn-primary" id="btnAiSend">发送</button>
+            <button class="btn" id="btnAiStop" hidden>停止生成</button>
+          </div>
+        </div>
+      </aside>
+
+      <button class="ai-expand" id="btnAiExpand" hidden>AI 助手 ⟨</button>
+    </div>
+
+    <!-- 状态栏 -->
+    <footer class="statusbar">
+      <span id="sbMode" class="sb-item">—</span>
+      <span id="sbStage" class="sb-item"></span>
+      <span class="sb-spacer"></span>
+      <span id="sbLength" class="sb-item"></span>
+      <span id="sbCursor" class="sb-item"></span>
+      <span class="sb-item">UTF-8</span>
+      <span id="sbVersion" class="sb-item"></span>
+    </footer>
+  </div>
+
+  <script src="vendor/codemirror/codemirror.js"></script>
+  <script src="vendor/codemirror/addon/edit/closebrackets.js"></script>
+  <script src="vendor/codemirror/addon/edit/matchbrackets.js"></script>
+  <script src="vendor/codemirror/addon/selection/active-line.js"></script>
+  <script src="ide.js"></script>
+</body>
+</html>

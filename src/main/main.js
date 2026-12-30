@@ -20,6 +20,8 @@ const { SettingsStore } = require('../core/settings-store');
 const appUpdater = require('../core/app-updater');
 const npcapManager = require('../core/npcap-manager');
 const { isNewer } = require('../core/version-utils');
+const httpMessage = require('../core/http-message');
+const aiClient = require('../core/ai-client');
 
 const dataDir = path.join(app.getPath('appData'), 'PacketSpy');
 const bootLogPath = path.join(dataDir, 'boot.log');
@@ -59,6 +61,10 @@ const DEFAULT_SETTINGS = {
   npcapSkipVersion: '',
   // v0.8.2 上次成功的更新下载线路（mirror/official），下次优先使用
   updatePreferSource: '',
+  // v1.0.0 IDE 包编辑器 AI 助手（OpenAI 兼容；本地 Ollama 同样走该协议）
+  aiBaseUrl: 'https://api.deepseek.com/v1',
+  aiApiKey: '',
+  aiModel: 'deepseek-chat',
   appearance: {
     theme: 'dark',
     accent: 'blue',
@@ -85,6 +91,22 @@ let wdClient = null;
 let wdStats = null;
 const wdDnsMap = new Map(); // 学习到的 domain -> Set<ip>
 const WD_DNS_MAX_DOMAINS = 1000;
+// v1.0.0 独立 IDE 编辑器：每个被编辑会话一个窗口；拦截上下文在事件到达时缓存，
+// 供后打开的 IDE 窗口读取（IDE 不自动弹出，由用户手动打开）。
+const ideWindows = new Map(); // sessionId -> BrowserWindow
+const interceptContexts = new Map(); // sessionId -> intercept payload
+const aiAbortControllers = new Map(); // ai requestId -> AbortController
+
+function broadcastToWindows(channel, payload) {
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send(channel, payload); } catch { /* 忽略 */ }
+  }
+  for (const w of ideWindows.values()) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send(channel, payload); } catch { /* 忽略 */ }
+    }
+  }
+}
 
 function wdAvailable() {
   try { return new WdQueue().available(); } catch { return false; }
@@ -148,9 +170,15 @@ function buildEngine(port) {
   if (proxy) proxy.stop();
   proxy = new MitmProxy({ port, certManager: certs });
   syncProxySettings();
-  proxy.on('session-updated', (s) => win && win.webContents.send('session-updated', s));
-  proxy.on('intercept', (d) => win && win.webContents.send('intercept', d));
-  proxy.on('intercept-done', (d) => win && win.webContents.send('intercept:done', d));
+  proxy.on('session-updated', (s) => broadcastToWindows('session-updated', s));
+  proxy.on('intercept', (d) => {
+    if (d && d.sessionId) interceptContexts.set(d.sessionId, d);
+    broadcastToWindows('intercept', d);
+  });
+  proxy.on('intercept-done', (d) => {
+    if (d && d.sessionId) interceptContexts.delete(d.sessionId);
+    broadcastToWindows('intercept:done', d);
+  });
   proxy.on('log', (t) => win && win.webContents.send('log', t));
 }
 
@@ -229,6 +257,43 @@ function createWindow() {
   });
   win.webContents.on('unresponsive', () => bootLog('渲染进程无响应（可能在处理超大报文/断点）'));
   win.on('closed', () => { bootLog('主窗口 closed'); win = null; });
+}
+
+// v1.0.0 独立 IDE 报文编辑器：与主窗口分离的新窗口（非模态、不附着），
+// 同一会话复用同一窗口；不随拦截事件自动弹出，只由用户手动打开。
+function createIdeWindow(sessionId) {
+  const key = String(sessionId || '');
+  const existing = ideWindows.get(key);
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore();
+    existing.show();
+    existing.focus();
+    return existing;
+  }
+  const theme = settings.appearance && settings.appearance.theme;
+  const ide = new BrowserWindow({
+    width: 1200,
+    height: 820,
+    minWidth: 940,
+    minHeight: 620,
+    title: 'PacketSpy IDE · 报文编辑器',
+    backgroundColor: theme === 'light' ? '#f4f6f9' : '#0d1117',
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false
+    }
+  });
+  ide.setMenuBarVisibility(false);
+  ide.loadFile(path.join(__dirname, '..', 'renderer', 'ide.html'), { query: { id: key } });
+  ide.once('ready-to-show', () => { try { ide.show(); } catch { /* ignore */ } });
+  ide.webContents.on('did-fail-load', (_e, code, desc) => bootLog(`IDE 页加载失败 ${code} ${desc}`));
+  ide.on('closed', () => { ideWindows.delete(key); });
+  ideWindows.set(key, ide);
+  return ide;
 }
 
 app.whenReady().then(() => {
@@ -601,6 +666,129 @@ ipcMain.handle('session:clear', () => { proxy.clearSessions(); return true; });
 ipcMain.handle('intercept:resolve', (_e, id, decision) => {
   proxy.resolveIntercept(id, decision);
   return true;
+});
+
+// ------------------------------------------------------------- IDE 独立编辑器
+ipcMain.handle('ide:open', (_e, payload) => {
+  const id = payload && payload.id;
+  if (!id) return { ok: false, error: '缺少会话 id' };
+  createIdeWindow(id);
+  return { ok: true };
+});
+
+ipcMain.handle('ide:context', (_e, id) => {
+  const key = String(id || '');
+  const pending = interceptContexts.get(key) || null;
+  let detail = null;
+  try {
+    const s = proxy && proxy.getSession(key);
+    if (s) detail = proxy.buildDetail(s);
+  } catch (err) {
+    bootLog(`ide:context 读取详情失败: ${err.message}`);
+  }
+  const source = pending ? pending.snapshot : detail;
+  let rawRequest = '';
+  let rawResponse = '';
+  try {
+    if (source) {
+      rawRequest = httpMessage.detailToRaw('request', source);
+      rawResponse = source.statusCode ? httpMessage.detailToRaw('response', source) : '';
+    }
+  } catch (err) {
+    bootLog(`ide:context 报文序列化失败: ${err.message}`);
+  }
+  return {
+    id: key,
+    pending: pending
+      ? { stage: pending.stage, timeoutMs: pending.timeoutMs, expiresAt: pending.expiresAt }
+      : null,
+    detail,
+    rawRequest,
+    rawResponse,
+    ai: { baseUrl: settings.aiBaseUrl, model: settings.aiModel, hasKey: !!settings.aiApiKey },
+    appearance: settings.appearance || {},
+    version: APP_VERSION
+  };
+});
+
+// IDE 提交整段原始报文：主进程解析成内核裁决协议，避免渲染层直接拼 IPC。
+ipcMain.handle('ide:resolve', (_e, payload) => {
+  const p = payload || {};
+  const id = p.id;
+  if (!id || !proxy) return { ok: false, error: '代理未运行或缺少会话 id' };
+  try {
+    if (p.action === 'drop') {
+      proxy.resolveIntercept(id, { action: 'drop' });
+      return { ok: true, action: 'drop' };
+    }
+    if (p.action === 'forward' && !p.raw) {
+      proxy.resolveIntercept(id, { action: 'forward' });
+      return { ok: true, action: 'forward' };
+    }
+    const stage = p.stage === 'response' ? 'response' : 'request';
+    if (stage === 'response') {
+      const parsed = httpMessage.parseResponseRaw(p.raw || '');
+      proxy.resolveIntercept(id, {
+        action: 'forward',
+        response: {
+          statusCode: parsed.statusCode,
+          statusMessage: parsed.statusMessage,
+          headers: parsed.headers,
+          body: parsed.body
+        }
+      });
+    } else {
+      const parsed = httpMessage.parseRequestRaw(p.raw || '');
+      proxy.resolveIntercept(id, {
+        action: 'forward',
+        request: {
+          method: parsed.method,
+          path: parsed.path,
+          headers: parsed.headers,
+          body: parsed.body
+        }
+      });
+    }
+    return { ok: true, action: 'modify-forward' };
+  } catch (err) {
+    bootLog(`ide:resolve 失败: ${err.message}`);
+    return { ok: false, error: err.message };
+  }
+});
+
+// AI 流式对话：渲染层 ai:chat 发起，主进程按 requestId 回推 chunk/done/error。
+ipcMain.on('ai:chat', async (event, req) => {
+  const r = req || {};
+  const requestId = String(r.requestId || Date.now());
+  const ac = new AbortController();
+  aiAbortControllers.set(requestId, ac);
+  const sender = event.sender;
+  const send = (channel, data) => {
+    try { if (sender && !sender.isDestroyed()) sender.send(channel, data); } catch { /* ignore */ }
+  };
+  try {
+    const stream = aiClient.streamChat({
+      baseUrl: settings.aiBaseUrl,
+      apiKey: settings.aiApiKey,
+      model: settings.aiModel,
+      messages: r.messages,
+      packetText: r.packetText,
+      stage: r.stage,
+      signal: ac.signal
+    });
+    for await (const delta of stream) send('ai:chunk', { requestId, delta });
+    send('ai:done', { requestId });
+  } catch (err) {
+    if (ac.signal.aborted) send('ai:done', { requestId, canceled: true });
+    else send('ai:error', { requestId, error: (err && err.message) || String(err) });
+  } finally {
+    aiAbortControllers.delete(requestId);
+  }
+});
+
+ipcMain.on('ai:cancel', (_e, requestId) => {
+  const ac = aiAbortControllers.get(String(requestId || ''));
+  if (ac) { try { ac.abort(); } catch { /* ignore */ } }
 });
 
 // ------------------------------------------------------------- Npcap / dumpcap

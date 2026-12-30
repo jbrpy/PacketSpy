@@ -461,6 +461,9 @@ class MitmProxy extends EventEmitter {
         if (decision.request) {
           if (decision.request.headers) reqHeaders = decision.request.headers;
           if (decision.request.body !== undefined) finalReqBody = Buffer.from(decision.request.body, 'utf8');
+          // IDE 允许改写请求起始行的方法与目标路径；host/上游连接保持不变。
+          if (decision.request.method) method = String(decision.request.method).toUpperCase();
+          if (decision.request.path) path = String(decision.request.path);
         }
       }
     }
@@ -535,6 +538,7 @@ class MitmProxy extends EventEmitter {
         }
         if (decision.response) {
           if (decision.response.statusCode !== undefined) session.statusCode = decision.response.statusCode;
+          if (decision.response.statusMessage) session.statusMessage = String(decision.response.statusMessage);
           if (decision.response.headers) resHeaders = decision.response.headers;
           if (decision.response.body !== undefined) finalResBody = Buffer.from(decision.response.body, 'utf8');
         }
