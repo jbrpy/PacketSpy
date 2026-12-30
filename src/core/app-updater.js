@@ -14,7 +14,12 @@ const fs = require('fs');
 const { spawn, execFile } = require('child_process');
 const { fetchJson, fetchText } = require('./net-http');
 const { downloadWithFailover } = require('./download-manager');
-const { verifyManifest } = require('./install-fingerprint');
+const {
+  verifyManifest,
+  isValidManifest,
+  manifestMatchesVersion,
+  shouldFlagRevision
+} = require('./install-fingerprint');
 const { isNewer } = require('./version-utils');
 
 const REPO_OWNER = 'jbrpy';
@@ -110,17 +115,30 @@ function pickManifestAsset(assets) {
   return list.find((a) => a && /^installed-manifest.*\.json$/i.test(a.name || '')) || null;
 }
 
-/** 多通道下载安装指纹清单（官方 + 镜像），失败返回 null（不影响常规更新判断）。 */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 多通道下载安装指纹清单（镜像 + 官方），每个通道短暂重试。
+ * 仅返回结构合法的清单；网络错误、镜像错误页、截断 JSON 均视为不可用。
+ * @returns {Promise<{manifest:object|null, url:string, error:string}>}
+ */
 async function fetchInstallManifest(manifestUrl) {
-  if (!manifestUrl) return null;
+  if (!manifestUrl) return { manifest: null, url: '', error: 'no-url' };
   const urls = buildDownloadUrls(manifestUrl, 'official');
+  let lastError = 'unknown';
   for (const url of urls) {
-    try {
-      const m = await fetchJson(url, { timeout: 15000 });
-      if (m && m.files && typeof m.files === 'object') return m;
-    } catch { /* 尝试下一通道 */ }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const m = await fetchJson(url, { timeout: 15000 });
+        if (isValidManifest(m)) return { manifest: m, url, error: '' };
+        lastError = 'invalid-manifest';
+      } catch (e) {
+        lastError = (e && e.message) || String(e);
+      }
+      await sleep(600);
+    }
   }
-  return null;
+  return { manifest: null, url: manifestUrl, error: lastError };
 }
 
 /**
@@ -175,33 +193,59 @@ async function checkForUpdate(currentVersion, options = {}) {
     manifestAsset: manifestAsset
       ? { name: manifestAsset.name, url: manifestAsset.browser_download_url }
       : null,
-    // 同版本修订包（哈希不一致）检测结果
+    // 同版本修订包（确认存在哈希不同的文件）检测结果
     revision: false,
     manifestChecked: false,
     manifestDiffCount: 0,
-    manifestMismatch: []
+    manifestMismatch: [],
+    manifestMissing: [],
+    manifestUnreadable: [],
+    manifestExpected: 0,
+    manifestCheckedCount: 0,
+    fingerprintReliable: false,
+    fingerprintReason: ''
   };
 
   // 版本号相同（无新版本）且提供了安装目录时，用文件指纹识别同版本补丁/重打包。
   const sameVersion = String(currentVersion || '').replace(/^[vV]/, '') === latest;
   if (!versionNewer && sameVersion && options.resourcesDir) {
+    const manifestUrl =
+      (manifestAsset && manifestAsset.browser_download_url) ||
+      `${installerUrl.replace(/\/[^/]*\.exe$/i, '')}/installed-manifest.json`;
+    result.manifestUrl = manifestUrl;
     try {
-      const manifestUrl =
-        (manifestAsset && manifestAsset.browser_download_url) ||
-        `${installerUrl.replace(/\/[^/]*\.exe$/i, '')}/installed-manifest.json`;
-      const manifest = await fetchInstallManifest(manifestUrl);
-      if (manifest && (!manifest.version || manifest.version === latest)) {
+      const fetchedManifest = await fetchInstallManifest(manifestUrl);
+      const manifest = fetchedManifest.manifest;
+      result.manifestUrl = fetchedManifest.url || manifestUrl;
+
+      if (manifest && manifestMatchesVersion(manifest, latest)) {
         const diff = await verifyManifest(options.resourcesDir, manifest);
+        const verdict = shouldFlagRevision(diff);
+
         result.manifestChecked = true;
-        result.manifestDiffCount = diff.different;
-        result.manifestMismatch = [...diff.mismatched, ...diff.missing].slice(0, 10);
-        if (diff.different > 0) {
+        result.manifestExpected = diff.expected;
+        result.manifestCheckedCount = diff.checked;
+        // 仅把“确实读到且哈希不同”的文件计入修订差异，避免缺失/占用误报。
+        result.manifestDiffCount = diff.mismatched.length;
+        result.manifestMismatch = diff.mismatched.slice(0, 10);
+        result.manifestMissing = diff.missing.slice(0, 10);
+        result.manifestUnreadable = diff.unreadable.slice(0, 10);
+        result.fingerprintReliable = verdict.reliable;
+        result.fingerprintReason = verdict.reason;
+
+        if (verdict.revision) {
           result.revision = true;
           result.hasUpdate = true;
         }
+      } else if (manifest) {
+        // 清单结构合法但版本不匹配：不用于当前版本判定。
+        result.fingerprintReason = 'manifest-version-mismatch';
+      } else {
+        result.fingerprintReason = `manifest-unavailable:${fetchedManifest.error || 'unknown'}`;
       }
-    } catch {
-      // 指纹校验失败（文件占用/权限/清单缺失）不阻断常规更新判断。
+    } catch (e) {
+      // 指纹校验整体异常（文件占用/权限/清单缺失）不阻断常规更新判断，也不提示修订。
+      result.fingerprintReason = `verify-error:${(e && e.message) || e}`;
     }
   }
 

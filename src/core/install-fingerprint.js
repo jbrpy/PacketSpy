@@ -76,38 +76,117 @@ function safeJoin(resourcesDir, rel) {
   return target;
 }
 
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+const MIN_MANIFEST_FILES = 1;
+const MAX_MANIFEST_FILES = 5000;
+
+/**
+ * 清单结构是否可信：必须是非空 files 对象，且每个值都是合法 SHA256。
+ * 用于拦截镜像返回的 HTML/JSON 错误页、截断或被替换的异常清单。
+ */
+function isValidManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest.files)) return false;
+  const files = manifest.files;
+  if (!files || typeof files !== 'object') return false;
+  const keys = Object.keys(files);
+  if (keys.length < MIN_MANIFEST_FILES || keys.length > MAX_MANIFEST_FILES) return false;
+  return keys.every((k) => typeof files[k] === 'string' && SHA256_RE.test(files[k]));
+}
+
+/** 清单版本必须与当前 Release 严格一致（清单由构建端写入 package.json 版本）。 */
+function manifestMatchesVersion(manifest, version) {
+  if (!isValidManifest(manifest)) return false;
+  if (manifest.version == null || manifest.version === '') return false;
+  const norm = (v) => String(v).replace(/^[vV]/, '');
+  return norm(manifest.version) === norm(version);
+}
+
 /**
  * 按官方清单校验本地 resources。
- * @returns {Promise<{checked:number, mismatched:string[], missing:string[], different:number}>}
+ *
+ * 三类异常严格分开，避免把“文件被占用 / 杀软拦截 / 权限不足 / 目录不对”
+ * 误计成“文件内容被修改”：
+ *  - mismatched：文件能正常读取，但 SHA256 与清单不同（内容确实变化，硬证据）；
+ *  - missing：路径不存在（ENOENT，可能是旧版本缺新增文件，也可能是被杀软删除）；
+ *  - unreadable：存在但无法 stat/读取（占用、权限、EISDIR 等），不代表内容不同。
+ *
+ * @returns {Promise<{expected,checked,matched,mismatched,missing,unreadable,different}>}
  */
 async function verifyManifest(resourcesDir, manifest) {
   const files = (manifest && manifest.files) || {};
   const expected = Object.keys(files);
   const mismatched = [];
   const missing = [];
+  const unreadable = [];
   let checked = 0;
+  let matched = 0;
 
   for (const rel of expected) {
     const abs = safeJoin(resourcesDir, rel);
-    if (!abs) { mismatched.push(rel); continue; }
-    if (!fs.existsSync(abs)) { missing.push(rel); continue; }
+    if (!abs) { unreadable.push(rel); continue; }
+
+    let stat;
+    try {
+      stat = fs.statSync(abs);
+    } catch (e) {
+      if (e && e.code === 'ENOENT') missing.push(rel);
+      else unreadable.push(rel);
+      continue;
+    }
+    if (!stat.isFile()) { unreadable.push(rel); continue; }
+
     try {
       const actual = await hashFile(abs);
       checked += 1;
-      if (actual.toLowerCase() !== String(files[rel]).toLowerCase()) {
-        mismatched.push(rel);
-      }
+      if (actual.toLowerCase() === String(files[rel]).toLowerCase()) matched += 1;
+      else mismatched.push(rel);
     } catch {
-      missing.push(rel);
+      // 读取中途被占用 / 权限 / IO 错误：不能据此判定哈希不符。
+      unreadable.push(rel);
     }
   }
 
   return {
+    expected: expected.length,
     checked,
+    matched,
     mismatched,
     missing,
-    different: mismatched.length + missing.length
+    unreadable,
+    // 仅用于日志/统计的异常总数；是否提示“修订包”请用 shouldFlagRevision。
+    different: mismatched.length + missing.length + unreadable.length
   };
+}
+
+/**
+ * 决定是否向用户提示“同版本修订包”。
+ *
+ * 保守策略（降低误报）：只有出现“可正常读取且哈希确实不同”的文件才提示。
+ * 真实的同版本补丁必然改动 app.asar 或解包的 src 模块，因此一定产生
+ * mismatched；而单纯的缺失 / 占用 / 权限 / 目录错配 / 清单异常不提示为补丁，
+ * 只记录日志，避免弱网、杀软或文件锁导致反复误报更新。
+ *
+ * @returns {{revision:boolean, reliable:boolean, reason:string}}
+ */
+function shouldFlagRevision(diff) {
+  if (!diff || typeof diff !== 'object') {
+    return { revision: false, reliable: false, reason: 'no-result' };
+  }
+  if (Array.isArray(diff.mismatched) && diff.mismatched.length > 0) {
+    return { revision: true, reliable: true, reason: 'hash-mismatch' };
+  }
+  const expected = diff.expected || 0;
+  const checked = diff.checked || 0;
+  if (expected > 0 && checked === 0) {
+    return { revision: false, reliable: false, reason: 'nothing-readable' };
+  }
+  if ((diff.unreadable || []).length > 0) {
+    return { revision: false, reliable: false, reason: 'unreadable' };
+  }
+  if ((diff.missing || []).length > 0) {
+    return { revision: false, reliable: false, reason: 'missing-only' };
+  }
+  return { revision: false, reliable: true, reason: 'match' };
 }
 
 module.exports = {
@@ -117,5 +196,8 @@ module.exports = {
   hashFile,
   listFiles,
   buildManifest,
-  verifyManifest
+  isValidManifest,
+  manifestMatchesVersion,
+  verifyManifest,
+  shouldFlagRevision
 };

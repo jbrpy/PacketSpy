@@ -926,6 +926,17 @@ ipcMain.handle('app:checkUpdate', async (_e, options) => {
   // process.resourcesPath 指向安装目录下的 resources，用于同版本补丁指纹比对。
   const resourcesDir = app.isPackaged ? process.resourcesPath : '';
   const info = await appUpdater.checkForUpdate(APP_VERSION, { resourcesDir });
+  try {
+    if (info && info.reachable && (info.manifestChecked || info.fingerprintReason || info.revision)) {
+      bootLog(
+        `指纹检测 latest=${info.latest} resources=${resourcesDir || '(dev)'} ` +
+        `checked=${info.manifestCheckedCount || 0}/${info.manifestExpected || 0} ` +
+        `mismatch=${info.manifestDiffCount || 0} missing=${(info.manifestMissing || []).length} ` +
+        `unreadable=${(info.manifestUnreadable || []).length} revision=${!!info.revision} ` +
+        `reason=${info.fingerprintReason || ''} manifest=${info.manifestUrl || ''}`
+      );
+    }
+  } catch { /* 日志失败不影响更新 */ }
   // 同版本修订包（哈希变化）不受此前“跳过该版本”影响：补丁内容已不同，应重新提醒。
   if (info.hasUpdate && !force && !info.revision && settings.updateSkipVersion === info.latest) {
     info.skipped = true;
